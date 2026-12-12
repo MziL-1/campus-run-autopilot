@@ -5,48 +5,77 @@ import dev.campusrun.core.policy.RunPolicy
 import java.util.Random
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.acos
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.sin
 import kotlin.math.sqrt
 
-/** One GPS sample of a synthesized run (spec C2 contract; Task 8's uploader consumes it). */
+/**
+ * One GPS sample of a synthesized run (spec C2 contract; Task 8's uploader consumes it).
+ *
+ * [accuracyM] and [timeJitterMs] are the per-sample realism fields the retro-anomaly
+ * fix threads to the wire `accuracy` and `time` fields of `allLocJson` (diagnosis §1
+ * rows 1-2): synthesized tracks carry a seeded 4-18 m autocorrelated accuracy drift and
+ * sub-second sampling jitter with exact start/stop anchors. The defaults (3.0 / 0)
+ * keep upstream `GpsPoint` behaviour for hand-built tracks.
+ */
 data class TrackPoint(
     val lat: Double,
     val lng: Double,
     val elapsedSec: Int,
     val speedMps: Double,
     val stepRateHz: Double,
+    /** GPS accuracy radius in metres (wire `accuracy`); synthesized: 4-18 m drift. */
+    val accuracyM: Double = 3.0,
+    /** Sub-second jitter of the wire `time` field in ms; run endpoints always 0. */
+    val timeJitterMs: Int = 0,
 )
 
 /**
  * Synthesizes a plausible, risk-controlled run track from a [RunPolicy] (spec C2, §5.5):
  *
- * - **Route** — a seeded wavy ellipse loop inscribed in the fence polygon. A slot sitting
- *   nearest a required point's angle is pinned to that point, so the path passes exactly
- *   through every required point. The loop scale is bisected until the *emitted* path
- *   length hits [targetDistanceM] (3 % bound) while every vertex and edge sample stays
- *   inside the fence ([Geo.insidePolygon], boundary inclusive); when one loop is shorter
- *   than the target the lap is repeated (runners do laps too).
+ * - **Route** — a seeded wavy ellipse loop inscribed in the fence polygon. EVERY issued
+ *   point pins its nearest free slot — `requiredPoints` ∪ `optionalPoints` ∪ raw
+ *   [RunPolicy.issuedPoints] coordinates (batch-1 gate: upstream `check_track` and the
+ *   server's type 9 rule demand passage of all issued points, `isFixed=0` included), so
+ *   the path passes exactly through each of them. The loop scale is bisected until the
+ *   *emitted* path length hits [targetDistanceM] (3 % bound) while every vertex and edge
+ *   sample stays inside the fence ([Geo.insidePolygon], boundary inclusive) — checked on
+ *   the FULL multi-lap route. When one loop is shorter than the target the lap is
+ *   repeated, and every lap after the first is shrunk by a seeded 1.5–3.5 % radial
+ *   factor (pinned slots stay exact), so laps never retrace identical geometry
+ *   (diagnosis §1 row 6).
  * - **Pacing** — a seeded multi-frequency speed profile (peak deviation 6–12 % around
- *   the mean) normalized to traverse the whole route in [durationSec]: mean pace is
- *   `1000 * durationSec / targetDistanceM` and instantaneous pace stays inside the
- *   policy window — natural variation, never a constant speed (§5.5-1).
+ *   the mean) shaped by the realism dynamics: a start-walk ramp over the first ~14–20 s,
+ *   a near-zero dwell when crossing each pinned checkpoint, and a slowdown at sharp
+ *   corners — then normalized to traverse the whole route in [durationSec]. Mean pace is
+ *   `1000 * durationSec / targetDistanceM`, so the policy window still holds while
+ *   individual samples may dip (diagnosis §1 row 5; the gate checks the mean).
  * - **Cadence** — speed-coupled wobble around ~166 steps/min, clamped inside spec C2's
- *   70–240 步频 band.
+ *   70–240 步频 band at every sample, dwell included.
+ * - **Sampling realism** — every sample carries a seeded 4–18 m autocorrelated
+ *   [TrackPoint.accuracyM] and a ±300 ms [TrackPoint.timeJitterMs] (first/last anchors
+ *   exact), and ~2 % of the inner seconds are dropped as missed samples: the wire times
+ *   jitter around 1 Hz instead of landing on an integer grid (diagnosis §1 rows 1, 2, 4).
+ *   Duplicate timestamps are impossible on the wire (upstream `check_track` and
+ *   [dev.campusrun.core.upload.deriveTotals] both require strictly increasing times), so
+ *   misses + jitter carry that property.
  * - **Determinism** — one [Random] stream per seed consumed in a fixed order: the same
  *   seed yields a byte-identical track, different seeds differ in route shape *and*
- *   speed profile (§5.5-2 anti-association between same-school users).
+ *   speed profile (§5.5-2 anti-association between same-school users). No wall-clock,
+ *   no uuid, no default-Random anywhere in this object.
  *
  * The fence must be star-shaped around its bounding-box centre (every convex fence, e.g.
- * a rectangular campus area, qualifies) and must contain each required point; geometry
+ * a rectangular campus area, qualifies) and must contain each pinned point; geometry
  * that makes the contract impossible is rejected with [IllegalArgumentException].
  */
 object TrackSynthesizer {
 
-    /** Loop slots: one every 5° of the ellipse; required points pin their nearest slot. */
+    /** Loop slots: one every 5° of the ellipse; issued points pin their nearest slot. */
     private const val SLOT_COUNT = 72
 
     private const val VALIDITY_BISECTIONS = 30
@@ -62,18 +91,65 @@ object TrackSynthesizer {
     /** Nonzero floor for the collapsed loop so a zero-length route cannot be emitted. */
     private const val SCALE_FLOOR = 1e-6
 
+    // ── GPS/motion realism (retro-anomaly diagnosis §1 rows 1-6) ──
+
+    /** Probability of dropping one inner second per sample (≈18 misses in a 900 s run). */
+    private const val SAMPLE_MISS_RATE = 0.02
+
+    /** Sub-second wire-time jitter bound: deltas land in [400, 1600] ms, never 1000. */
+    private const val JITTER_LIMIT_MS =300
+
+    /** AR(1) coefficient of the accuracy drift — lag-1 correlation ≈ 0.92. */
+    private const val ACCURACY_PHI = 0.92
+    private const val ACCURACY_MEAN_M = 11.0
+    private const val ACCURACY_SD_M = 7.0
+
+    /** Per-lap radial shrink of UNPINNED slots (lap1 onward): geometry never repeats. */
+    private const val LAP_SHRINK_MIN = 0.015
+    private const val LAP_SHRINK_MAX = 0.035
+
+    /** Start-walk ramp: factor at t=0 rising to 1.0 over 14–20 s. */
+    private const val RAMP_MIN_SEC = 14
+    private const val RAMP_EXTRA_SEC = 6
+    private const val RAMP_START_FACTOR = 0.35
+
+    /** Checkpoint dwell: speed multiplier at the pin, over a ±0.6–1.0 m arc window. */
+    private const val DWELL_DEPTH_MIN = 0.14
+private const val DWELL_DEPTH_MAX = 0.22
+    private const val DWELL_WIDTH_MIN_M = 0.6
+    private const val DWELL_WIDTH_MAX_M = 1.0
+
+    /** Corner slowdownat turns ≥ 10°, over a ±3 m arc window. */
+    private const val TURN_ANGLE_DEG = 10.0
+    private const val TURN_WIDTH_M= 3.0
+    private const val TURN_DEPTH_MIN = 0.55
+    private const val TURN_DEPTH_MAX = 0.80
+
+    /** Fixed-point iterations that placedwells/corners on the final scale. */
+    private const val DYNAMICS_ITERATIONS = 3
+
     fun synthesize(policy: RunPolicy, targetDistanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> {
-        require(targetDistanceM > 0) { "targetDistanceM must be positive, got $targetDistanceM" }
-        require(durationSec > 0) { "durationSec must be positive, got $durationSec" }
+        require(targetDistanceM >0) { "targetDistanceM must be positive, got $targetDistanceM" }
+        require(durationSec > 0) {"durationSec must be positive, got $durationSec" }
         val fence = policy.fence
-        require(fence.size >= 3) { "fence must be a polygon of at least 3 points, got ${fence.size}" }
-        require(policy.requiredPoints.size <= SLOT_COUNT) {
-            "required points (${policy.requiredPoints.size}) exceed loop capacity ($SLOT_COUNT)"
+        require(fence.size >= 3) {"fence must be a polygon of at least 3 points, got ${fence.size}" }
+
+        // Pin EVERY issued point: required ∪ optional ∪ raw five-point coordinates.
+        // Batch-1's shells already pass required+optional as `requiredPoints` in the
+        // all-points attempt; taking the union here makes the synthesizer itself robust
+        // for any caller (the required-only fallback now pins optional points too, so
+        // the gate's isFixed=0 leg can never be starved of geometry).
+        val pinTargets = (
+            policy.requiredPoints +policy.optionalPoints +
+                policy.issuedPoints.map { LatLng(it.lat, it.lng) }
+            ).distinct()
+        require(pinTargets.size <= SLOT_COUNT) {
+            "issued points (${pinTargets.size}) exceed loop capacity ($SLOT_COUNT)"
         }
-        policy.requiredPoints.forEach { p ->
-            require(Geo.insidePolygon(p, fence)) { "required point $p lies outside the fence" }
+        pinTargets.forEach { p ->
+            require(Geo.insidePolygon(p, fence)) {"issued point $p lies outside the fence" }
         }
-        if (policy.maxDistancePerRunM > 0) {
+        if (policy.maxDistancePerRunM >0) {
             require(targetDistanceM <= policy.maxDistancePerRunM) {
                 "target $targetDistanceM m exceeds the policy cap ${policy.maxDistancePerRunM} m"
             }
@@ -93,13 +169,13 @@ object TrackSynthesizer {
         val latMax = fence.maxOf { it.lat }
         val lngMin = fence.minOf { it.lng }
         val lngMax = fence.maxOf { it.lng }
-        val originLat = (latMin + latMax) / 2
+        val originLat = (latMin+ latMax) / 2
         val originLng = (lngMin + lngMax) / 2
         val mPerLat = Geo.distanceM(LatLng(originLat, originLng), LatLng(originLat + 1.0, originLng))
         val mPerLng = Geo.distanceM(LatLng(originLat, originLng), LatLng(originLat, originLng + 1.0))
         val frame = Frame(originLat, originLng, mPerLat, mPerLng)
         val halfWidthM = (lngMax - lngMin) / 2 * mPerLng
-        val halfHeightM = (latMax - latMin) / 2 * mPerLat
+        val halfHeightM= (latMax - latMin) / 2 * mPerLat
 
         // Seeded wavy ellipse loop (radial lobes 1/3/5/7 give each seed its own shape).
         val theta0 = rng.nextDouble() * 2 * PI
@@ -109,7 +185,7 @@ object TrackSynthesizer {
         val lobe7 = 0.02 + rng.nextDouble() * 0.04
         val phase1 = rng.nextDouble() * 2 * PI
         val phase3 = rng.nextDouble() * 2 * PI
-        val phase5 = rng.nextDouble() * 2 * PI
+        val phase5 =rng.nextDouble() * 2 * PI
         val phase7 = rng.nextDouble() * 2 * PI
         val slotAngles = DoubleArray(SLOT_COUNT) { theta0 + 2 * PI * it / SLOT_COUNT }
         val baseSlots = Array(SLOT_COUNT) { i ->
@@ -122,50 +198,33 @@ object TrackSynthesizer {
             Vec2(halfWidthM * 0.99 * cos(th) * r, halfHeightM * 0.99 * sin(th) * r)
         }
 
-        // Pin each required point to its nearest free slot: the route passes through it.
+        // Pin each issued point to its nearest free slot: the route passes through it.
         val pinnedSlots = arrayOfNulls<Vec2>(SLOT_COUNT)
-        policy.requiredPoints.forEach { required ->
-            val local = frame.toLocal(required)
+        val pinIndexBySlot = IntArray(SLOT_COUNT) { -1 }
+        pinTargets.forEachIndexed { pinIndex, target ->
+            val local = frame.toLocal(target)
             val wanted = atan2(local.y, local.x)
             var best = -1
             var bestDelta = Double.MAX_VALUE
             for (i in 0 until SLOT_COUNT) {
                 if (pinnedSlots[i] != null) continue
                 val delta = abs(angularDistance(slotAngles[i], wanted))
-                if (delta < bestDelta) {
+                if (delta <bestDelta) {
                     bestDelta = delta
                     best = i
                 }
             }
             pinnedSlots[best] = local
+            pinIndexBySlot[best] = pinIndex
         }
 
-        fun singleLapAt(scale: Double): List<Vec2> =
-            buildRoute(pinnedSlots, baseSlots, scale, laps = 1)
-
-        fun validAt(scale: Double): Boolean = validRoute(singleLapAt(scale), frame, fence)
-
-        // Largest loop scale whose vertices and edge samples all stay inside the fence.
-        var scaleLo = 0.0
-        var scaleHi = SCALE_CEILING
-        if (validAt(scaleHi)) {
-            scaleLo = scaleHi
-        } else {
-            require(validAt(scaleLo)) { "fence centre or required-point spokes fall outside the fence" }
-            repeat(VALIDITY_BISECTIONS) {
-                val mid = (scaleLo + scaleHi) / 2
-                if (validAt(mid)) scaleLo = mid else scaleHi = mid
+        // Per-lap seeded inward shrink of unpinned slots (drawn for every lap/slot up
+        // front so the Random stream has a fixed length; lap 0 stays canonical so each
+        // later lap provably differs from the first).
+        val lapShrink = Array(MAX_LAPS) { lap ->
+            DoubleArray(SLOT_COUNT) {
+                if (lap == 0) 0.0 else LAP_SHRINK_MIN + rng.nextDouble() * (LAP_SHRINK_MAX - LAP_SHRINK_MIN)
             }
-        }
-        val maxScale = scaleLo
-
-        // One lap may be too short for the target — repeat it (a lap-around-the-track run).
-        var laps = 1
-        val longestLoopM = polylineLength(singleLapAt(maxScale))
-        while (laps < MAX_LAPS && longestLoopM * laps < targetDistanceM * 1.05) laps++
-        require(longestLoopM * laps >= targetDistanceM * 1.05) {
-            "fence cannot contain $targetDistanceM m: largest in-fence loop is " +
-                "${longestLoopM * MAX_LAPS} m over $MAX_LAPS laps"
         }
 
         // Seeded speed profile: surge/settle around the mean, peak deviation 6–12 %.
@@ -184,10 +243,10 @@ object TrackSynthesizer {
             val peakDeviation = 0.06 + rng.nextDouble() * 0.06
             var maxDev = 0.0
             for (t in 0 until durationSec) {
-                val x = (t + 0.5) / durationSec
+                val x = (t +0.5) / durationSec
                 val dev = ampSlow * sin(2 * PI * cyclesSlow * x + phSlow) +
                     ampMid * sin(2 * PI * cyclesMid * x + phMid) +
-                    ampFast * sin(2 * PI * cyclesFast * x + phFast)
+                    ampFast * sin(2 * PI* cyclesFast * x + phFast)
                 speedFactors[t] = dev
                 maxDev = max(maxDev, abs(dev))
             }
@@ -202,10 +261,91 @@ object TrackSynthesizer {
             }
         }
 
-        fun routeAt(scale: Double): List<Vec2> = buildRoute(pinnedSlots, baseSlots, scale, laps)
+        // ── Realism draws (fixed order, all before any search →determinism) ──
+        val skip = BooleanArray(durationSec + 1) { t ->
+            t in 1 until durationSec &&rng.nextDouble() < SAMPLE_MISS_RATE
+        }
+        val accuracy = DoubleArray(durationSec + 1)
+        run {
+            var ar = rng.nextGaussian()
+            val innovation = sqrt(1.0 - ACCURACY_PHI * ACCURACY_PHI)
+            for (t in 0..durationSec) {
+                ar = ACCURACY_PHI * ar + innovation * rng.nextGaussian()
+                accuracy[t] = (ACCURACY_MEAN_M + ACCURACY_SD_M * ar).coerceIn(4.0, 18.0)
+            }
+        }
+        val jitter = IntArray(durationSec + 1) { t ->
+            if (t == 0 || t == durationSec) 0 else rng.nextInt(2 * JITTER_LIMIT_MS + 1) - JITTER_LIMIT_MS
+        }
+        val rampSec = RAMP_MIN_SEC + rng.nextInt(RAMP_EXTRA_SEC + 1)
+        val dwellDepth = DoubleArray(SLOT_COUNT)
+        val dwellWidth = DoubleArray(SLOT_COUNT)
+        for (slot in 0 until SLOT_COUNT) {
+            if (pinIndexBySlot[slot] >= 0) {
+                dwellDepth[slot] = DWELL_DEPTH_MIN + rng.nextDouble() * (DWELL_DEPTH_MAX - DWELL_DEPTH_MIN)
+                dwellWidth[slot] = DWELL_WIDTH_MIN_M + rng.nextDouble() * (DWELL_WIDTH_MAX_M - DWELL_WIDTH_MIN_M)
+            }
+        }
+        val turnDepth = Array(MAX_LAPS) {
+            DoubleArray(SLOT_COUNT) {TURN_DEPTH_MIN + rng.nextDouble() * (TURN_DEPTH_MAX - TURN_DEPTH_MIN) }
+        }
 
-        fun emittedLengthAt(scale: Double): Double =
-            emittedLengthM(frame, routeAt(scale), speedFactors, cadenceWobble, durationSec)
+        fun routeAt(scale: Double, laps: Int): List<Vec2> =
+            buildRoute(pinnedSlots, baseSlots, scale, laps, lapShrink)
+
+        fun validAt(scale: Double, laps: Int): Boolean =
+validRoute(routeAt(scale, laps), frame, fence)
+
+        /** Largest scale whose FULL [laps]-lap route stays inside the fence. */
+fun findMaxScale(laps: Int): Double {
+            var lo = 0.0
+            var hi = SCALE_CEILING
+            if (validAt(hi, laps)) return hi
+            require(validAt(lo, laps)) {"fence centre or issued-point spokes fall outside the fence" }
+            repeat(VALIDITY_BISECTIONS) {
+                val mid = (lo + hi) / 2
+                if (validAt(mid, laps)) lo = mid else hi = mid
+            }
+            return lo
+        }
+
+        // Lap count and scaleco-depend (per-lap variation can shrink the largest valid
+        // loop): converge by raisingthe lap count until one lap × laps clears the 1.05×
+        // target head-room the length bisection needs.
+        var laps = 1
+        var maxScale = findMaxScale(laps)
+        var loopLenM = polylineLength(routeAt(maxScale, laps)) / laps
+        while (loopLenM * laps <targetDistanceM * 1.05 && laps < MAX_LAPS) {
+            val needed = ceil(targetDistanceM * 1.05 / loopLenM).toInt()
+            laps = if (needed > laps) minOf(needed, MAX_LAPS) else minOf(laps + 1, MAX_LAPS)
+            maxScale = findMaxScale(laps)
+            loopLenM = polylineLength(routeAt(maxScale, laps)) / laps
+        }
+        require(loopLenM *laps >= targetDistanceM * 1.05) {
+            "fence cannot contain $targetDistanceM m: largest in-fence loop is "+
+                "${loopLenM * laps} m over $laps laps"
+        }
+
+                // Measured on the EXACT shape the final track is emitted with: the realism
+        // dynamics lengthen the sampled path slightly (clustered samples stop cutting
+        // corners), so bisecting on the unshaped walk could land ABOVE the target and
+        // trip the validator's +30 m ceiling on an accepted 2030 m run.
+        fun emittedLengthAt(scale: Double): Double {
+            val candidate = routeAt(scale, laps)
+            val shaped = refineDynamics(
+                route = candidate,
+                base = speedFactors,
+                rampSec = rampSec,
+                dwellDepth = dwellDepth,
+                dwellWidth = dwellWidth,
+                turnDepth = turnDepth,
+                durationSec = durationSec,
+            )
+            return Geo.pathLengthM(
+                emit(frame, candidate, shaped, skip, accuracy, jitter, cadenceWobble, durationSec)
+                    .map { LatLng(it.lat, it.lng) },
+            )
+        }
 
         // Bracket the length root: collapsed route shorter than target, max loop longer.
         require(emittedLengthAt(SCALE_FLOOR) < targetDistanceM) {
@@ -213,7 +353,7 @@ object TrackSynthesizer {
                 "(${emittedLengthAt(SCALE_FLOOR)} m with $laps laps)"
         }
         require(emittedLengthAt(maxScale) >= targetDistanceM) {
-            "largest in-fence loop emits only ${emittedLengthAt(maxScale)} m for a $targetDistanceM m target"
+"largest in-fence loop emits only ${emittedLengthAt(maxScale)} m for a $targetDistanceM m target"
         }
 
         // Bisect the loop scale; invariant: valid(lenLo) && len(lenLo) < target <= len(lenHi).
@@ -221,33 +361,58 @@ object TrackSynthesizer {
         var lenHi = maxScale
         repeat(LENGTH_BISECTIONS) {
             val mid = (lenLo + lenHi) / 2
-            if (validAt(mid) && emittedLengthAt(mid) < targetDistanceM) {
+            if (validAt(mid, laps) && emittedLengthAt(mid) < targetDistanceM) {
                 lenLo = mid
             } else {
                 lenHi = mid
             }
         }
 
-        val track = emit(frame, routeAt(lenLo), speedFactors, cadenceWobble, durationSec)
+        val route = routeAt(lenLo, laps)
+        // Realism dynamics depend on the FINAL scale (dwells must land on the pins):
+        // applied after the bisection; emit() renormalizes so the path length is
+        // unaffected (sampled corner-cutting shifts stay far inside the 3 % bound).
+        val shape = refineDynamics(
+            route = route,
+            base = speedFactors,
+            rampSec = rampSec,
+            dwellDepth = dwellDepth,
+            dwellWidth = dwellWidth,
+            turnDepth = turnDepth,
+            durationSec = durationSec,
+        )
+        val track = emit(frame, route, shape, skip, accuracy, jitter, cadenceWobble, durationSec)
         val finalLengthM = Geo.pathLengthM(track.map { LatLng(it.lat, it.lng) })
-        require(abs(finalLengthM - targetDistanceM) / targetDistanceM <= 0.03) {
+        require(abs(finalLengthM - targetDistanceM) / targetDistanceM<= 0.03) {
             "synthesized path length $finalLengthM m is not within 3% of $targetDistanceM m"
         }
         return track
     }
 
-    /** Closes the loop: [laps] cycles of the slots, then the first slot again. */
+    /**
+     * Closes the loop: [laps] cycles of the slots, then the first slot again. Unpinned
+     * slots of lap ≥ 1 shrink radially by [shrink]'s seeded factor — every lap after the
+     * first takes different geometry (diagnosis §1 row 6) — while pinned slots stay
+     * exact on every lap (≤20 m passage property, all issued points).
+     */
     private fun buildRoute(
         pinned: Array<Vec2?>,
         base: Array<Vec2>,
         scale: Double,
         laps: Int,
-    ): List<Vec2> {
-        val route = ArrayList<Vec2>(base.size * laps + 1)
-        repeat(laps) {
-            for (i in base.indices) route += pinned[i] ?: Vec2(base[i].x * scale, base[i].y * scale)
+        shrink: Array<DoubleArray>,
+    ): List<Vec2>{
+        fun vertex(lap: Int, i: Int): Vec2 {
+            val pin = pinned[i]
+            if (pin != null) return pin
+            val factor = scale* (1.0 - shrink[lap][i])
+            return Vec2(base[i].x * factor, base[i].y * factor)
         }
-        route += pinned[0] ?: Vec2(base[0].x * scale, base[0].y * scale)
+        val route = ArrayList<Vec2>(base.size * laps + 1)
+        for (lap in 0 until laps) {
+            for (i in base.indices) route += vertex(lap, i)
+        }
+        route += vertex(0, 0)
         return route
     }
 
@@ -277,48 +442,172 @@ object TrackSynthesizer {
     }
 
     /**
-     * Walks [route] at 1 Hz over [durationSec]: positions from arc-length lookup,
-     * speed from the normalized speed profile (whole route covered exactly once),
+     * Shapes [base] with the realism dynamics of diagnosis §1 row 5: the start-walk ramp
+     * (time-local), a near-zero dwell at every lap's pinned checkpoint vertices and a
+     * milder slowdown at sharp corners (both arc-local). Arc positions depend on the
+     * shapeitself, so the arc events are re-placed for [DYNAMICS_ITERATIONS] fixed
+     * point iterations — deterministic, no randomnessinvolved.
+     */
+    private fun refineDynamics(
+        route: List<Vec2>,
+        base: DoubleArray,
+        rampSec: Int,
+        dwellDepth: DoubleArray,
+        dwellWidth: DoubleArray,
+        turnDepth: Array<DoubleArray>,
+        durationSec: Int,
+    ): DoubleArray {
+        val cumulative = DoubleArray(route.size)
+                for (i in 1 until route.size) {
+            cumulative[i] = cumulative[i - 1] + route[i - 1].distanceTo(route[i])
+        }
+        val routeLength = cumulative.last()
+        require(routeLength > 0.0) { "route has zero length" }
+        val laps = if (route.size > 1) (route.size - 1) / SLOT_COUNT else 0
+
+        // One dwell event per lap x pinned slot: (pin arc, depth, half-width in seconds).
+        // Windows are placed in TIME around the pin's arrival second (see below) so
+        // samples are guaranteed to land inside the dwell - an arc-local window can fall
+        // between two 1 Hz samples and silently never fire.
+        data class DwellEvent(val arc: Double, val depth: Double, val halfSec: Int)
+        val dwells = ArrayList<DwellEvent>()
+        for (lap in 0 until laps) {
+            for (slot in 0 until SLOT_COUNT) {
+                val index = lap * SLOT_COUNT + slot
+                if (index >= route.size) break
+                if (dwellDepth[slot] > 0.0) {
+                    dwells += DwellEvent(
+                        arc = cumulative[index],
+                        depth = dwellDepth[slot],
+                        halfSec = ceil(dwellWidth[slot] / 0.4).toInt(),
+                    )
+                }
+            }
+        }
+        // Corner events stay arc-local (opportunistic; the pin dwells carry the
+        // checkpoint behaviour): (arc, half-width m, depth).
+        val turns = ArrayList<Triple<Double, Double, Double>>()
+        for (index in 1 until route.size - 1) {
+            val lap = minOf(index / SLOT_COUNT, turnDepth.size - 1)
+            val slot = index % SLOT_COUNT
+if (turnAngleDeg(route[index - 1], route[index], route[index + 1]) >= TURN_ANGLE_DEG) {
+                turns += Triple(cumulative[index], TURN_WIDTH_M, turnDepth[lap][slot])
+}
+        }
+
+        var shape = base.copyOf()
+        repeat(DYNAMICS_ITERATIONS) {
+            var sum = 0.0
+            for (f in shape) sum += f
+            val speedScale = routeLength / sum
+            val arcs = DoubleArray(durationSec + 1)
+            for (t in 1..durationSec) arcs[t] = arcs[t - 1] + speedScale * shape[t - 1]
+            // Arrival second of each pin under the CURRENT shape: the sample whose arc
+            // sits nearest the pin — re-placed every iteration so the dwell follows the
+            // runner throughthe slowdowns it itself introduces (fixed point).
+            val arrivals = IntArray(dwells.size) { i ->
+                val target = dwells[i].arc
+                var best = 0
+                var bestDelta = Double.MAX_VALUE
+                for (t in 0..durationSec) {
+                    val delta = abs(arcs[t] - target)
+                    if (delta < bestDelta) {
+                        bestDelta = delta
+                        best = t
+                    }
+                }
+                best
+            }
+            val next = DoubleArray(durationSec)
+            for (t in 0 until durationSec) {
+                var factor = if (t < rampSec) RAMP_START_FACTOR + (1.0 - RAMP_START_FACTOR) * t / rampSec else 1.0
+                for (i in dwells.indices) {
+                    val dt = abs(t - arrivals[i])
+                    val halfSec = dwells[i].halfSec
+                    if (dt <= halfSec) {
+                        factor *= 1.0 - (1.0 - dwells[i].depth) * (1.0 - dt.toDouble() / (halfSec + 1))
+                    }
+                }
+                val arc = arcs[t]
+                for ((eventArc, halfWidth, depth) in turns) {
+                    val offset = abs(arc - eventArc)
+                    if (offset < halfWidth) {
+                        factor *= 1.0 - (1.0 - depth) * (1.0 - offset / halfWidth)
+                    }
+                }
+                next[t] = base[t] * factor
+            }
+            shape = next
+        }
+        return shape
+    }
+
+    /** Turn angle at [v] in degrees (0 = straight, 180 = full reversal). */
+    private fun turnAngleDeg(prev: Vec2, v: Vec2, next: Vec2): Double {
+        val ax = v.x - prev.x
+        val ay = v.y - prev.y
+        val bx = next.x - v.x
+        val by = next.y - v.y
+        val lenA = sqrt(ax * ax + ay * ay)
+        val lenB = sqrt(bx * bx + by * by)
+        if (lenA < 1e-9 || lenB < 1e-9) return 0.0
+        val cosine = ((ax * bx + ay * by) / (lenA * lenB)).coerceIn(-1.0, 1.0)
+        return Math.toDegrees(acos(cosine))
+    }
+
+    /**
+     * Walks [route] at nominal 1 Hz over [durationSec]: positions from arc-length
+     * lookup, speed from the normalized shape (whole route covered exactly once),
      * cadence from speed plus a seeded wobble, clamped to spec C2's 70–240 band.
+     * Seconds marked in [skip] still advance time and arc but emit no sample — the
+     * occasional missed fix inside the 1 Hz envelope (diagnosis §1 row 4).
      */
     private fun emit(
         frame: Frame,
         route: List<Vec2>,
-        speedFactors: DoubleArray,
+        shape: DoubleArray,
+        skip: BooleanArray,
+        accuracy: DoubleArray,
+        jitter: IntArray,
         cadenceWobble: DoubleArray,
         durationSec: Int,
     ): List<TrackPoint> {
         val cumulative = DoubleArray(route.size)
         for (i in 1 until route.size) {
-            cumulative[i] = cumulative[i - 1] + route[i - 1].distanceTo(route[i])
+            cumulative[i] = cumulative[i -1] + route[i - 1].distanceTo(route[i])
         }
         val routeLength = cumulative.last()
         require(routeLength > 0.0) { "route has zero length" }
 
-        var sumFactors = 0.0
-        for (f in speedFactors) sumFactors += f
-        val speedScale = routeLength / sumFactors
+        var sumShape = 0.0
+        for (f in shape) sumShape += f
+        val speedScale = routeLength/ sumShape
         val meanSpeedMps = routeLength / durationSec
 
         fun sample(elapsed: Int, arc: Double, speedMps: Double): TrackPoint {
             val global = frame.toGlobal(pointAt(route, cumulative, arc))
-            val cadence = (
+val cadence = (
                 166.0 + 45.0 * (speedMps / meanSpeedMps - 1.0) +
                     cadenceWobble[minOf(elapsed, cadenceWobble.size - 1)]
                 ).coerceIn(110.0, 200.0)
-            return TrackPoint(global.lat, global.lng, elapsed, speedMps, cadence)
+            return TrackPoint(
+                lat = global.lat,
+                lng = global.lng,
+                elapsedSec = elapsed,
+                speedMps = speedMps,
+                stepRateHz = cadence,
+                accuracyM = accuracy[elapsed],
+                timeJitterMs = jitter[elapsed],
+            )
         }
 
         val points = ArrayList<TrackPoint>(durationSec + 1)
-        points += sample(0, 0.0, speedScale * speedFactors[0])
         var arc = 0.0
+if (!skip[0]) points += sample(0, 0.0, speedScale * shape[0])
         for (t in 1..durationSec) {
-            arc += speedScale * speedFactors[t - 1]
-            val speed = if (t < durationSec) {
-                speedScale * speedFactors[t]
-            } else {
-                speedScale * speedFactors[durationSec - 1]
-            }
+            arc += speedScale * shape[t - 1]
+            if (skip[t]) continue
+            val speed = speedScale * shape[minOf(t, durationSec - 1)]
             points += sample(t, arc, speed)
         }
         return points
@@ -342,20 +631,10 @@ object TrackSynthesizer {
         return Vec2(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t)
     }
 
-    private fun emittedLengthM(
-        frame: Frame,
-        route: List<Vec2>,
-        speedFactors: DoubleArray,
-        cadenceWobble: DoubleArray,
-        durationSec: Int,
-    ): Double = Geo.pathLengthM(
-        emit(frame, route, speedFactors, cadenceWobble, durationSec).map { LatLng(it.lat, it.lng) },
-    )
-
     /** Wrapped angular difference in (−π, π]. */
     private fun angularDistance(a: Double, b: Double): Double {
         var delta = (a - b) % (2 * PI)
-        if (delta > PI) delta -= 2 * PI
+        if (delta> PI) delta -= 2 * PI
         if (delta < -PI) delta += 2 * PI
         return delta
     }

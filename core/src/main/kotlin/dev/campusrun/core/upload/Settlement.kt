@@ -168,8 +168,8 @@ object Settlement {
             "roomId" to JsonPrimitive(0),
             "segmentJson" to JsonPrimitive("[]"),
             "signature" to JsonPrimitive(signature),
-            "speedPerTenSec" to speedBuckets(totals, startTimeMs),
-            "stepsPerTenSec" to stepBuckets(totals, startTimeMs),
+            "speedPerTenSec" to speedBuckets(track, startTimeMs),
+            "stepsPerTenSec" to stepBuckets(track, startTimeMs),
         )
 
         // Upstream save_record key order (builder.py:225-271): sign fields and extras
@@ -283,7 +283,24 @@ internal fun deriveTotals(track: List<TrackPoint>): TrackTotals {
     return TrackTotals(durationSec, totalDis, totalSteps)
 }
 
-/** Upstream `allLocJson`: one `GpsPoint.to_dict()` per sample, absolute epoch ms. */
+/**
+ * Upstream `allLocJson`: one `GpsPoint.to_dict()` per sample, absolute epoch ms.
+ *
+ * Realism divergence from upstream's constant defaults (retro-anomaly diagnosis §1
+ * rows 1-2, brief items 1-2): `accuracy` carries the synthesizer's per-sample
+ * [TrackPoint.accuracyM] (seeded 4-18 m autocorrelated drift) and `time` adds
+ * [TrackPoint.timeJitterMs] (sub-second jitter; the first/last anchors stay exact so
+ * `startTime`/`stopTime` and upstream `check_track`'s endpoint rules still hold) —
+ * the fingerprints a semester-level statistical sweep can read straight off
+ * `run_data`. Hand-built tracks keep upstream's `3.0` / strict-grid behaviour via
+ * the [TrackPoint] defaults.
+ *
+ * `isValid` deliberately stays `true` on EVERY point (documented choice, diagnosis
+ * row 3 / brief item 7): a server-side invalid-point drop could skip a pinned
+ * checkpoint and flip the type 9 「按顺序通过所有点位」 recheck — the exact rule we
+ * must not endanger — so point-level realism is carried by the accuracy drift
+ * instead of validity flags.
+ */
 internal fun allLocJson(track: List<TrackPoint>, startTimeMs: Long): String =
     buildJsonArray {
         track.forEach { point ->
@@ -291,22 +308,33 @@ internal fun allLocJson(track: List<TrackPoint>, startTimeMs: Long): String =
                 buildJsonObject {
                     put("lat", point.lat)
                     put("lon", point.lng)
-                    put("time", startTimeMs + point.elapsedSec * 1000L)
+put("time", startTimeMs + point.elapsedSec * 1000L + point.timeJitterMs)
                     put("speed", point.speedMps)
-                    put("accuracy", 3.0) // upstream GpsPoint default
+                    put("accuracy", point.accuracyM)
                     put("isValid", true)
                 },
             )
         }
     }.toString()
 
-/** Upstream `time_buckets` distance buckets (10 s, integer-division arithmetic). */
-internal fun speedBuckets(totals: TrackTotals, startTimeMs: Long): JsonArray =
-    bucketWindows(totals) { begin, end, index ->
-        val cents = totals.totalDis * 100L
-        val length = (cents * end / (totals.durationSec * 1000L) - cents * begin / (totals.durationSec * 1000L)) / 100.0
+/**
+ * 10 s distance buckets with upstream `consistency.time_buckets` window/queue semantics
+ * *derived from the same samples `allLocJson` publishes* (retro-anomaly §1 row 7,
+ * brief item 5): the cumulative haversine distance is interpolated at each bucket
+ * boundary over the wire timeline, scaled so the buckets telescope to
+ * [TrackTotals.totalDis] exactly, then floor-differenced in cents — the same integer
+ * arithmetic upstream applies, so a uniform track still reproduces upstream's bytes
+ * (SettlementTest golden) while a synthesized track's buckets finally move with its
+ * varying speeds instead of the constant 26.71 m that contradicted run_data's ±12 %
+ * speed wander by cross-check.
+ */
+internal fun speedBuckets(track: List<TrackPoint>, startTimeMs: Long): JsonArray {
+    val totals = deriveTotals(track)
+    val boundaryCents = distanceCentsAtBoundaries(track, startTimeMs, totals)
+    return bucketWindows(totals) { begin, end, index ->
+        val cents = boundaryCents[index] - boundaryCents[index - 1]
         buildJsonObject {
-            put("distance", length)
+            put("distance", cents / 100.0)
             put("beginTime", startTimeMs + begin)
             put("endTime", startTimeMs + end)
             put("flag", 0)
@@ -314,24 +342,129 @@ internal fun speedBuckets(totals: TrackTotals, startTimeMs: Long): JsonArray =
             put("queueNum", index)
         }
     }
+}
 
-/** Upstream `time_buckets` step buckets (10 s, integer-division arithmetic). */
-internal fun stepBuckets(totals: TrackTotals, startTimeMs: Long): JsonArray {
+/**
+ * Cumulative bucket-boundary distances in cents (1/100 m): boundary `k`sits at
+ * `min(k × 10 s, duration)` on the WIRE timeline (point times incl. jitter), scaled
+ * by`totalDis × 100 / pathLength` so the final boundary lands on `totalDis` exactly —
+ * the floor-differenced buckets then telescope to [TrackTotals.totalDis] to the cent
+ * (T8's sum invariant) while every single bucket matches the distance the wire
+ * samples actually cover.
+ */
+private fun distanceCentsAtBoundaries(
+    track: List<TrackPoint>,
+    startTimeMs: Long,
+    totals: TrackTotals,
+): LongArray {
     val durationMs = totals.durationSec * 1000L
+    val bucketCount = ((durationMs + BUCKET_MS - 1) / BUCKET_MS).toInt()
+    val times = LongArray(track.size) { startTimeMs + track[it].elapsedSec * 1000L + track[it].timeJitterMs }
+    val cumulative = DoubleArray(track.size)
+    for (i in 1 until track.size) {
+        cumulative[i] = cumulative[i - 1] + Geo.distanceM(
+            LatLng(track[i - 1].lat, track[i - 1].lng),
+            LatLng(track[i].lat, track[i].lng),
+        )
+    }
+    val totalM = cumulative.last()
+    val targetCents = totals.totalDis * 100L
+    val scale = if (totalM > 0.0) targetCents / totalM else 100.0
+    val boundaryCents = LongArray(bucketCount + 1)
+    var pointer = 0
+    for (bucket in 1..bucketCount) {
+        val boundaryMs = startTimeMs + minOf(bucket *BUCKET_MS, durationMs)
+        while (pointer < track.size - 2 && times[pointer + 1] < boundaryMs) pointer++
+        val metres = when {
+            boundaryMs<= times.first() -> 0.0
+            boundaryMs >= times.last() -> totalM
+            else -> {
+                val span = times[pointer + 1] - times[pointer]
+                val fraction = if (span <= 0L) 1.0 else (boundaryMs - times[pointer]).toDouble() / span
+                cumulative[pointer] + (cumulative[pointer + 1] - cumulative[pointer]) * fraction.coerceIn(0.0, 1.0)
+            }
+        }
+        boundaryCents[bucket] = floor(metres * scale + BUCKET_EPSILON).toLong()
+    }
+    return boundaryCents
+}
+
+/**
+ * 10 s step buckets derived from the SAME per-point cadence (`stepRateHz`) — upstream
+ * `time_buckets` windows, fed by realistic points (retro-anomaly §1 row 8, brief item
+ * 6). `stepsNum` is the floor-difference of the scaled per-second accumulation (exact
+ * telescoping to [TrackTotals.totalSteps]); `maxDiff`/`minDiff`/`avgDiff` carry the
+ * within-bucket per-second cadence DELTAS a real pedometer reports as non-zero — a
+ * documented divergence from upstream's linear split, which pins all three at 0.0
+ * (a constant-cadence track still yields 0.0 here, byte-identical to the golden).
+ */
+internal fun stepBuckets(track: List<TrackPoint>, startTimeMs: Long): JsonArray {
+    val totals = deriveTotals(track)
+    val seconds = totals.durationSec
+    val cellSteps = perSecondSteps(track, seconds)
+    val prefix = DoubleArray(seconds + 1)
+    for (i in 0 until seconds) prefix[i + 1] = prefix[i] + cellSteps[i]
+    val wireTotal= prefix[seconds]
+    val scale = if (wireTotal > 0.0) totals.totalSteps / wireTotal else 1.0
+    val bucketCount = (seconds + BUCKET_SECONDS - 1) / BUCKET_SECONDS
+    val boundarySteps = LongArray(bucketCount + 1)
+    for (queue in 0..bucketCount) {
+        val cell = minOf(queue * BUCKET_SECONDS, seconds)
+        boundarySteps[queue] = floor(prefix[cell] * scale + BUCKET_EPSILON).toLong()
+    }
     return bucketWindows(totals) { begin, end, index ->
-        val steps = totals.totalSteps * end / durationMs - totals.totalSteps * begin / durationMs
+        val steps = boundarySteps[index] - boundarySteps[index -1]
+        val from = (index - 1) * BUCKET_SECONDS
+        val to = minOf(index * BUCKET_SECONDS, seconds)
+        var maxDiff = 0.0
+        var minDiff = 0.0
+        var sumDiff = 0.0
+        var count = 0
+        for (i in from + 1 until to) {
+            val diff = cellSteps[i] - cellSteps[i - 1]
+            if (diff > maxDiff) maxDiff = diff
+            if (diff < minDiff) minDiff = diff
+            sumDiff += diff
+            count++
+        }
         buildJsonObject {
             put("stepsNum", steps)
             put("beginTime", startTimeMs + begin)
             put("endTime", startTimeMs + end)
             put("flag", 0)
-            put("maxDiff", 0.0)
-            put("minDiff", 0.0)
-            put("avgDiff", 0.0)
+            put("maxDiff", maxDiff)
+            put("minDiff", minDiff)
+            put("avgDiff", if (count > 0) sumDiff / count else 0.0)
             put("state", 0)
             put("queueNum", index)
         }
     }
+}
+
+/**
+ * Steps attributed to each nominal 1-second cell of the wire timeline: every track
+ * interval contributes `stepRateHz × overlap / 60000` to the cells its jittered wire
+ * span covers — the same accumulation [deriveTotals] sums into [TrackTotals.totalSteps].
+ */
+private fun perSecondSteps(track:List<TrackPoint>, seconds: Int): DoubleArray {
+    val cellSteps = DoubleArray(seconds)
+    for (i in 0 until track.size- 1) {
+        val from = track[i].elapsedSec * 1000L + track[i].timeJitterMs
+        val to = track[i + 1].elapsedSec * 1000L + track[i + 1].timeJitterMs
+        val rate = track[i].stepRateHz
+        var cursor = maxOf(from, 0L)
+        while (cursor < to) {
+            val cellEnd = cursor - cursor % 1000L + 1000L
+            val stop = minOf(cellEnd, to)
+            val overlap = stop - cursor
+            if (overlap > 0L) {
+                val cell = (cursor / 1000L).toInt()
+                if (cell in 0 until seconds) cellSteps[cell] += rate * overlap / 60_000.0
+            }
+            cursor = stop
+        }
+    }
+    return cellSteps
 }
 
 /** `for begin in range(0, duration_ms, 10000): end = min(begin + 10000, duration_ms)`. */
@@ -417,6 +550,15 @@ private fun JsonObject.intContent(key: String): Int? {
 
 private const val SIGN_FIELD_COUNT = 31
 private const val BUCKET_MS = 10_000L
+private const val BUCKET_SECONDS = 10
+
+/**
+ * Float guard on the floor() boundary derivation: cumulativemetres/step sums carry
+ * ~1e-10 rounding noise, and a boundary that should land exactly onan integer cent
+ * (the final `totalDis × 100`, a uniform track's everyboundary) must not floor one
+ * below it. 1e-6 is orders above the noise and orders below one cent.
+ */
+private const val BUCKET_EPSILON = 1e-6
 
 /** Upstream `save_record` key order (builder.py:225-271). */
 private val SAVE_RECORD_ORDER = listOf(

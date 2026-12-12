@@ -204,8 +204,8 @@ class RunUploader(
         put("uid", gzipBase64(uid))
         put("uuid", gzipBase64(uuid))
         put("run_data", gzipBase64(allLocJson(track, startTimeMs)))
-        put("step_freq_json", gzipBase64(stepBuckets(totals, startTimeMs).toString()))
-        put("speed_json", gzipBase64(speedBuckets(totals, startTimeMs).toString()))
+        put("step_freq_json", gzipBase64(stepBuckets(track, startTimeMs).toString()))
+        put("speed_json", gzipBase64(speedBuckets(track, startTimeMs).toString()))
         put("segment_json", gzipBase64("[]"))
         // builder.py:284 gzips the SAME five_pt_json the save/record body carries — the
                 // checkpoint envelope the server rebuilds record details FROM (jsonFromObs).

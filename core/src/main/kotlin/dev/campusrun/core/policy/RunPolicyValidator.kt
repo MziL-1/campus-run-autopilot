@@ -20,8 +20,11 @@ import kotlin.math.roundToInt
  *    violate).
  * 2. **点位未全过** — every ISSUED point must be approached within [PASS_RADIUS_M] of
  *    the track: the `isFixed=1` required points **and** the `isFixed=0` optional ones.
- *    The synthesizer pins the route exactly through each issued point (sampled at 1 Hz,
- *    so sub-speed metres away), which makes 50 m a wide but finite tolerance. Widening
+  *    The synthesizer pins the route exactly through each issued point itself — it takes
+ *    `requiredPoints ∪ optionalPoints ∪ issuedPoints` as its pin set (batch-1: even a
+ *    required-only shell pathpins optional points) — sampled at 1 Hz with only
+ *    occasional skipped seconds, so the pass is a few metres away at worst, which makes
+ *    50 m a wide but finite tolerance. Widening
  *    the gate from required-only to ALL issued points is upstream
  *    `consistency.check_track` semantics (`running/consistency.py:115-117`: it iterates
  *    every `five_points` entry without looking at `isFixed`) and matches the server's
@@ -68,8 +71,8 @@ object RunPolicyValidator {
 
     /**
      * Required-point acceptance radius in metres. GPS-realistic (the server compares
-     * 1 Hz samples against the issued checkpoint), and ~10x the synthesizer's worst-case
-     * sample-to-pinned-vertex gap (half a second at run speed).
+     * 1 Hz samples against the issued checkpoint), and ~9x the synthesizer's worst-case
+     * sample-to-pinned-vertex gap (a skipped second at run speed ≈ 5.5 m).
      */
     const val PASS_RADIUS_M = 50.0
 

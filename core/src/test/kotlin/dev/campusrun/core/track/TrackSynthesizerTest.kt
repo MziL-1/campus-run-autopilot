@@ -109,7 +109,15 @@ class TrackSynthesizerTest {
         )
     }
 
-    /** spec C2 步频校验 (70–240) + §5.5-1 natural variation — no constant-speed tell. */
+    /**
+     * spec C2 步频校验 (70–240) + §5.5-1 natural variation — no constant-speed tell.
+     *
+     * The instant pace window is asserted over the dominant share of samples only: the
+     * retro-anomaly fix (walk-in ramp, corner slowdown, checkpoint dwell) deliberately
+     * dips individual samples below the window — the gated quantity is the MEAN pace
+     * (`mean pace within policy window` + RunPolicyValidator), while `stepRateHz` must
+          * stay inside [70, 240] at every sample, dwell included.
+     */
     @Test
     fun `step rate in spec bounds and pace varies naturally`() {
         track.forEach {
@@ -118,8 +126,13 @@ class TrackSynthesizerTest {
         val paces = track.map { 1000.0 / it.speedMps }
         val minPace = paces.min()
         val maxPace = paces.max()
-        assertTrue(minPace >= policy.paceMinSecPerKm, "instant pace $minPace below window")
-        assertTrue(maxPace <= policy.paceMaxSecPerKm, "instant pace $maxPace above window")
+        val window = policy.paceMinSecPerKm.toDouble()..policy.paceMaxSecPerKm.toDouble()
+        val inside = paces.count { it in window }
+        assertTrue(
+            inside >= paces.size * 3 / 4,
+            "only $inside of ${paces.size} samples sit inside the pace window — the walk " +
+"ramp / checkpoint dwell dips must stay exceptional, not dominant",
+        )
         assertTrue(
             maxPace - minPace >= 10.0,
             "pace is effectively constant: min=$minPace max=$maxPace s/km",
