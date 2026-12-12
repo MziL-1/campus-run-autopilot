@@ -620,6 +620,9 @@ def settlement_build_case(builder, consistency, models):
     original = builder.compute_original_sign(sign_map)
 
     # fivePointJson: upstream builder.py:210-219 envelope for sport_type=1, run_area_id=-1.
+    # geoFencesJson follows builder.py:217-218 with the PRODUCTION call of client.py:180,
+    # which always passes geo_fences_json=json.dumps([f.raw for f in fences]) - the
+    # captured school advertises no fences, so the appended value is the literal "[]".
     inner = [
         {"lat": p[0], "lon": p[1], "isFixed": 1, "isPass": True,
          "pointName": "P_%d" % (i + 1), "position": i + 1}
@@ -630,6 +633,7 @@ def settlement_build_case(builder, consistency, models):
         "fivePointJson": json.dumps(inner, separators=(",", ":")),
         "runAreaId": -1,
         "freedomShowFence": False,
+        "geoFencesJson": "[]",
     }, separators=(",", ":"))
 
     # First/last 10 s buckets straight from upstream time_buckets + models to_dict.

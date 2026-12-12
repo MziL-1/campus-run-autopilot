@@ -170,7 +170,7 @@
           "unCompleteReason": 0
         }
       },
-      "fivePointJson": "{\"useZip\":false,\"fivePointJson\":\"[{\\\"lat\\\":34.7018,\\\"lon\\\":113.7021,\\\"isFixed\\\":1,\\\"isPass\\\":true,\\\"pointName\\\":\\\"P_1\\\",\\\"position\\\":1},{\\\"lat\\\":34.7042,\\\"lon\\\":113.7055,\\\"isFixed\\\":1,\\\"isPass\\\":true,\\\"pointName\\\":\\\"P_2\\\",\\\"position\\\":2}]\",\"runAreaId\":-1,\"freedomShowFence\":false}",
+      "fivePointJson": "{\"useZip\":false,\"fivePointJson\":\"[{\\\"lat\\\":34.7018,\\\"lon\\\":113.7021,\\\"isFixed\\\":1,\\\"isPass\\\":true,\\\"pointName\\\":\\\"P_1\\\",\\\"position\\\":1},{\\\"lat\\\":34.7042,\\\"lon\\\":113.7055,\\\"isFixed\\\":1,\\\"isPass\\\":true,\\\"pointName\\\":\\\"P_2\\\",\\\"position\\\":2}]\",\"runAreaId\":-1,\"freedomShowFence\":false,\"geoFencesJson\":\"[]\"}",
       "bucketCount": 76,
       "firstSpeedBucket": {
         "distance": 27.42,

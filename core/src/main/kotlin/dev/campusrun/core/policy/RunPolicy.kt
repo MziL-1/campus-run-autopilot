@@ -1,7 +1,31 @@
 package dev.campusrun.core.policy
 
+import kotlinx.serialization.json.JsonObject
+
 /** A WGS-84-ish point as delivered by the run API (`lat` + `lng`/`lon`). */
 data class LatLng(val lat: Double, val lng: Double)
+
+/**
+ * One `pointsResModels` entry from the five-point issuance, kept **verbatim** so the
+ * settlement/OBS envelope can re-emit the server's own checkpoint identity instead of
+ * re-inventing it:
+ *
+ * - [raw] is the whole API entry as delivered (upstream `GeoPoint.raw`,
+ *   `policy/models.py:92-93`) — `id`, `pointName`/`name`, `isFixed`, `position`, plus the
+ *   `flag`/`state`/`glat`/`glon`/`glng` keys upstream's `FivePoint.raw` subset copies
+ *   (`running/builder.py:94`).
+ * - [lat] / [lng] are the validated coordinates (`lng` or `lon` spellings both accepted,
+ *   exactly like the parser); the pair normalises them the way upstream's
+ *   `GeoPoint.as_checkpoint` does before the builder reads `cp["lng"]`.
+ *
+ * Kept in **server order** — upstream never re-sorts the answer
+ * (`policy/client.py:179-181`), and the server's `position` field travels inside [raw].
+ */
+data class IssuedPoint(
+    val lat: Double,
+    val lng: Double,
+    val raw: JsonObject,
+)
 
 /**
  * Server-advertised rules for one run, flattened from the 7.4.x `runModePolicy` and
@@ -60,4 +84,29 @@ data class RunPolicy(
      * surface the count the school actually requires.
      */
     val weekCountGoal: Int = 0,
+    /**
+     * The ONE run-scoped uuid of this run, minted when the policy is read and threaded
+     * through every later stage — upstream's `running/client.py:131` creates `run_uuid`
+     * **before** the five-point query and hands the same value to
+     * `policy/client.py:117` (the `uuid` request field, reached at `client.py:141`) and
+     * to the builder (`client.py:156` → `builder.py:64`), which stamps it on the
+     * save/record body (`builder.py:194`/`:268`), the OBS payload (`:279`) and the
+     * object key (`:292`).
+     *
+     * `""` means "no run fetched yet": parser-only constructions ([parseRunPolicy]) carry
+     * no run identity, and the uploader refuses an empty one rather than minting a second
+     * uuid — that mismatch was exactly the checkpoint-evidence gap this field closes
+     * (`.superpowers/sdd/fix1-checkpoint-chain-report.md`).
+     */
+    val runUuid: String = "",
+    /**
+     * Raw five-point entries in **server order**, non-empty only when the checkpoints
+     * came from `/api/v560/get/1/distance/{d}` (the live no-fence school). The
+     * settlement envelope ([dev.campusrun.core.upload.Settlement.fivePointJson]) and the
+     * OBS `fixed_point_json` re-emit them verbatim (upstream `FivePoint.to_dict`),
+     * preserving the server's `pointName`/`position`/`isFixed` instead of the old
+     * self-invented `P_n` numbering. Schools whose points come from fence `passPoints`
+     * keep the coordinate-only reconstruction — there are no raw entries to preserve.
+     */
+    val issuedPoints: List<IssuedPoint> = emptyList(),
 )

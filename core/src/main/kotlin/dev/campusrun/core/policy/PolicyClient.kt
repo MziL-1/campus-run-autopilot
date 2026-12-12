@@ -42,6 +42,13 @@ class PolicyClient(val api: ApiClient) {
         api.setCredentials(token.uid, token.value)
         val campusUnid = selectUnid.toIntOrNull() ?: 0
 
+        // ONE run-scoped uuid for this run: minted HERE, before the five-point query, so
+        // the issuance request (fetchCheckpoints), the OBS object key/payload and the
+        // save/record `uuid` field are one identity — upstream `running/client.py:131`
+        // mints `run_uuid` at exactly this point and threads it through
+        // `policy/client.py:117` → `client.py:156` → `builder.py:64/194/268/279/292`.
+        val runUuid = UUID.randomUUID().toString()
+
         val policyPath = if (mode == INDOOR_MODE) INDOOR_POLICY_PATH else RUN_POLICY_PATH
         val policy = api.post(
             policyPath,
@@ -68,15 +75,19 @@ class PolicyClient(val api: ApiClient) {
             base.optionalPoints.isEmpty()
         ) {
             val anchor = parseCheckpointAnchor(fence) ?: LatLng(NO_FENCE_ANCHOR_DEG, NO_FENCE_ANCHOR_DEG)
-            val checkpoints = fetchCheckpoints(token, base.minDistancePerRunM, anchor, campusUnid)
+            val checkpoints = fetchCheckpoints(token, base.minDistancePerRunM, anchor, campusUnid, runUuid)
             if (checkpoints.required.isNotEmpty() || checkpoints.optional.isNotEmpty()) {
                 return base.copy(
                     requiredPoints = checkpoints.required,
                     optionalPoints = checkpoints.optional,
+                    issuedPoints = checkpoints.points,
+                    runUuid = runUuid,
                 )
             }
         }
-        return base
+        // The uuid is minted per fetch even when the fence already carries the points
+        // (upstream mints run_uuid unconditionally at client.py:131).
+        return base.copy(runUuid = runUuid)
     }
 
     /**
@@ -90,7 +101,13 @@ class PolicyClient(val api: ApiClient) {
      * `last_checkpoint_error` and returns `[]` rather than failing the run flow; only
      * transport failures propagate (they already aborted the two calls before this one).
      */
-    private fun fetchCheckpoints(token: Token, distanceM: Int, anchor: LatLng, selectUnid: Int): Checkpoints {
+    private fun fetchCheckpoints(
+        token: Token,
+        distanceM: Int,
+        anchor: LatLng,
+        selectUnid: Int,
+        runUuid: String,
+    ): Checkpoints {
         val path = "$CHECKPOINT_PATH_PREFIX$distanceM"
         val sign = md5Hex(CHECKPOINT_SIGN_ORIGIN + path + CHECKPOINT_SIGN_SALT)
         val payload = api.post(
@@ -99,7 +116,9 @@ class PolicyClient(val api: ApiClient) {
                 put("longitude", anchor.lng)
                 put("latitude", anchor.lat)
                 put("selectedUnid", selectUnid)
-                put("uuid", UUID.randomUUID().toString())
+                // The run-scoped uuid (upstream `policy/client.py:117` `uuid_str or
+                // uuid4()`), threaded from fetch — NOT a fresh random per request.
+                put("uuid", runUuid)
                 put("runec", "")
                 put("runAreaId", -1)
                 put("sign", sign)
@@ -361,10 +380,17 @@ private fun JsonObject.stringField(key: String): String? {
     return primitive.content
 }
 
-/** Five-point result: `pointsResModels` split by `isFixed` (0 = optional, else required). */
-private data class Checkpoints(val required: List<LatLng>, val optional: List<LatLng>)
+/**
+ * Five-point result: `pointsResModels` split by `isFixed` (0 = optional, else required),
+ * plus [points] — the raw entries in server order for the settlement/OBS envelope.
+ */
+private data class Checkpoints(
+    val required: List<LatLng>,
+    val optional: List<LatLng>,
+    val points: List<IssuedPoint>,
+)
 
-private val NO_CHECKPOINTS = Checkpoints(emptyList(), emptyList())
+private val NO_CHECKPOINTS = Checkpoints(emptyList(), emptyList(), emptyList())
 
 /**
  * Upstream `get_run_checkpoints` response handling (`policy/client.py:157-184`),
@@ -387,6 +413,7 @@ private fun parseCheckpoints(payload: JsonElement): Checkpoints {
         if (points.isEmpty()) return NO_CHECKPOINTS
         val required = mutableListOf<LatLng>()
         val optional = mutableListOf<LatLng>()
+        val raw = mutableListOf<IssuedPoint>()
         for (element in points) {
             val point = element as? JsonObject ?: return NO_CHECKPOINTS
             val lat = point.doubleField("lat") ?: return NO_CHECKPOINTS
@@ -394,8 +421,11 @@ private fun parseCheckpoints(payload: JsonElement): Checkpoints {
             if (lat !in -90.0..90.0 || lng !in -180.0..180.0) return NO_CHECKPOINTS
             val target = if (point.intField("isFixed") == 0) optional else required
             target += LatLng(lat, lng)
+            // The whole entry is preserved (upstream GeoPoint.raw -> FivePoint.raw), so
+            // the envelope keeps the server's pointName/position/id/flag/state/glat/glon.
+            raw += IssuedPoint(lat, lng, point)
         }
-        return Checkpoints(required, optional)
+        return Checkpoints(required, optional, raw)
     } catch (_: IllegalArgumentException) {
         return NO_CHECKPOINTS // upstream catches (TypeError, ValueError, KeyError) -> []
     }

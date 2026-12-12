@@ -93,7 +93,24 @@ class ValidatorTest {
 
         val violations = RunPolicyValidator.validate(cleanTrack, withPoint, nowNoon)
 
-        assertKeyword(violations, "缺必经点")
+        // "点位未全过" is the sentence both shells surface (upstream `check_track` demands
+        // the track touch EVERY issued point — consistency.py:115-117).
+        assertKeyword(violations, "点位未全过")
+        assertTrue(violations.any { it.contains("必经点") }, "required points must be named: $violations")
+        assertTrue(violations.none { it.contains("出围栏") }, "fence itself must stay satisfied: $violations")
+    }
+
+    @Test
+    fun `missing optional point rejected`() {
+        // isFixed=0 points are ISSUED points too: upstream check_track iterates every
+        // five_point without looking at isFixed, and the server's type 9 rule says
+        // "按顺序通过所有点位". A required-only gate used to let this through.
+        val withOptional = policy().copy(optionalPoints = listOf(LatLng(30.0150, 120.0150)))
+
+        val violations = RunPolicyValidator.validate(cleanTrack, withOptional, nowNoon)
+
+        assertKeyword(violations, "点位未全过")
+        assertTrue(violations.any { it.contains("可选点") }, "optional points must be named: $violations")
         assertTrue(violations.none { it.contains("出围栏") }, "fence itself must stay satisfied: $violations")
     }
 
@@ -103,6 +120,21 @@ class ValidatorTest {
         val pinned = TrackSynthesizer.synthesize(withPoint, targetDistanceM = 2080, durationSec = 700, seed = 11L)
 
         assertEquals(emptyList<String>(), RunPolicyValidator.validate(pinned, withPoint, nowNoon))
+    }
+
+    @Test
+    fun `synthesized track through the optional point passes the gate`() {
+        // Positive half of the optional leg: routing through an isFixed=0 point keeps the
+        // gate clean, so widening it must not invent violations for touched points.
+        val withOptional = policy().copy(optionalPoints = listOf(LatLng(30.0150, 120.0150)))
+        val pinned = TrackSynthesizer.synthesize(
+            withOptional.copy(requiredPoints = listOf(LatLng(30.0150, 120.0150))),
+            targetDistanceM = 2080,
+            durationSec = 700,
+            seed = 11L,
+        )
+
+        assertEquals(emptyList<String>(), RunPolicyValidator.validate(pinned, withOptional, nowNoon))
     }
 
     @Test

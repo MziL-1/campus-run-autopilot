@@ -18,9 +18,15 @@ import kotlin.math.roundToInt
  *    ([Geo.insidePolygon], boundary inclusive). Skipped when the school advertises no
  *    fence (`fence` smaller than a polygon: a school without `geoFences` has nothing to
  *    violate).
- * 2. **缺必经点** — every required point must be approached within [PASS_RADIUS_M] of the
- *    track. The synthesizer pins the route exactly through each required point (sampled
- *    at 1 Hz, so sub-speed metres away), which makes 50 m a wide but finite tolerance.
+ * 2. **点位未全过** — every ISSUED point must be approached within [PASS_RADIUS_M] of
+ *    the track: the `isFixed=1` required points **and** the `isFixed=0` optional ones.
+ *    The synthesizer pins the route exactly through each issued point (sampled at 1 Hz,
+ *    so sub-speed metres away), which makes 50 m a wide but finite tolerance. Widening
+ *    the gate from required-only to ALL issued points is upstream
+ *    `consistency.check_track` semantics (`running/consistency.py:115-117`: it iterates
+ *    every `five_points` entry without looking at `isFixed`) and matches the server's
+ *    type 9 rule 「按顺序通过所有点位」 — a required-only gate could hand the server a
+ *    record whose optional checkpoints the track never touched.
  * 3. **距离不足** — the emitted path length must reach the run's distance floor:
  *    `max(minDistancePerRunM, 2000)`. The 2000 m half is the settlement completeness
  *    floor (`Settlement` sends upstream builder's `selDistance = 2000`; anything shorter
@@ -100,7 +106,19 @@ object RunPolicyValidator {
         policy.requiredPoints.forEachIndexed { index, required ->
             val nearestM = track.minOf { Geo.distanceM(LatLng(it.lat, it.lng), required) }
             if (nearestM > PASS_RADIUS_M) {
-                violations += "缺必经点: 必经点 #${index + 1} 距轨迹最近 ${nearestM.roundToInt()}m " +
+                violations += "点位未全过: 必经点 #${index + 1} 距轨迹最近 ${nearestM.roundToInt()}m " +
+                    "(> ${PASS_RADIUS_M.toInt()}m)"
+            }
+        }
+
+        // Optional (isFixed=0) points are ISSUED points too — upstream check_track gates
+        // every five_point entry regardless of isFixed (consistency.py:115-117), and the
+        // server's type 9 rule is 「按顺序通过所有点位」. Same radius, same wording, so
+        // both shells surface one clear "点位未全过" refusal instead of a required-only pass.
+        policy.optionalPoints.forEachIndexed { index, optional ->
+            val nearestM = track.minOf { Geo.distanceM(LatLng(it.lat, it.lng), optional) }
+            if (nearestM > PASS_RADIUS_M) {
+                violations += "点位未全过: 可选点 #${index + 1} 距轨迹最近 ${nearestM.roundToInt()}m " +
                     "(> ${PASS_RADIUS_M.toInt()}m)"
             }
         }

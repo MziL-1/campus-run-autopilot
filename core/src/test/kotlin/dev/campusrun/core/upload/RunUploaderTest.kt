@@ -4,6 +4,9 @@ import dev.campusrun.core.api.ApiClient
 import dev.campusrun.core.config.ProtocolParams
 import dev.campusrun.core.crypto.NetSecKit
 import dev.campusrun.core.crypto.Signer
+import dev.campusrun.core.policy.IssuedPoint
+import dev.campusrun.core.policy.LatLng
+import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.track.TrackPoint
@@ -69,7 +72,7 @@ class RunUploaderTest {
         val track = uploadTrackFixture()
         val token = Token("session-value", "90001", "55001", null)
 
-        val handle = uploader.uploadTrack(token, track)
+        val handle = uploader.uploadTrack(token, track, uploadPolicy())
 
         // Upstream flow order: GMT sync -> credential request -> signed PUT.
         val gmt = server.takeRequest()
@@ -104,6 +107,9 @@ class RunUploaderTest {
             "objectKey must follow run_data/{yyyyMMddHH}/{uuid}.json, got $objectKey",
         )
         assertTrue(objectKey.contains(handle.uuid), "objectKey must embed the handle uuid")
+        // The uuid threaded from the five-point issuance (upstream client.py:131) — one
+        // identity for issuance, object key and settlement.
+        assertEquals(RUN_UUID, handle.uuid)
 
         // 2. Signed PUT to OBS (running/client.py upload_to_obs): plain JSON, signed headers.
         val put = server.takeRequest()
@@ -118,7 +124,25 @@ class RunUploaderTest {
         assertEquals(handle.uuid, gunzip(payload, "uuid"))
         assertEquals("", gunzip(payload, "rrid"))
         assertEquals("[]", gunzip(payload, "segment_json"))
-        assertEquals("[]", gunzip(payload, "fixed_point_json"))
+        // builder.py:284: fixed_point_json = gzip(five_pt_json) — the SAME envelope the
+        // save/record body carries. The empty "[]" this port used to publish meant the
+        // server rebuilt record details from an EMPTY checkpoint container.
+        val fixedPointJson = gunzip(payload, "fixed_point_json")
+        assertEquals(Settlement.fivePointJson(uploadPolicy()), fixedPointJson)
+        val fixedEnvelope = Json.parseToJsonElement(fixedPointJson).jsonObject
+        assertEquals("[]", fixedEnvelope.getValue("geoFencesJson").jsonPrimitive.content)
+        assertEquals(-1, fixedEnvelope.getValue("runAreaId").jsonPrimitive.content.toInt())
+        val fixedInner = Json.parseToJsonElement(fixedEnvelope.getValue("fivePointJson").jsonPrimitive.content).jsonArray
+        assertEquals(
+            listOf("点位一", "点位四"),
+            fixedInner.map { it.jsonObject.getValue("pointName").jsonPrimitive.content },
+            "the server's point names must reach OBS untouched",
+        )
+        assertEquals(
+            listOf(1, 4),
+            fixedInner.map { it.jsonObject.getValue("position").jsonPrimitive.content.toInt() },
+        )
+        assertEquals(RUN_UUID, gunzip(payload, "uuid"), "OBS payload uuid == issuance uuid")
         assertEquals("", gunzip(payload, "runFaceCheck"))
         assertEquals("", gunzip(payload, "extension_json"))
         assertEquals("", gunzip(payload, "laps_json"))
@@ -163,7 +187,7 @@ class RunUploaderTest {
         val uploader = uploader()
 
         assertThrows(java.io.IOException::class.java) {
-            uploader.uploadTrack(Token("session-value", "90001", "55001", null), uploadTrackFixture())
+            uploader.uploadTrack(Token("session-value", "90001", "55001", null), uploadTrackFixture(), uploadPolicy())
         }
     }
 
@@ -344,6 +368,38 @@ class RunUploaderTest {
     private fun uploadTrackFixture(): List<TrackPoint> =
         List(61) { i -> TrackPoint(34.705, 113.7 + i * 0.00002, i, 0.5, 160.0) }
 
+    /**
+     * The upload's run-scoped inputs: ONE uuid threaded from the five-point issuance
+     * (upstream `running/client.py:131`) and two issued entries shaped like
+     * `pointsResModels` (fixture `policy/five_point.json`).
+     */
+    private fun uploadPolicy(): RunPolicy = RunPolicy(
+        requiredPoints = listOf(LatLng(34.7546, 113.6208)),
+        optionalPoints = listOf(LatLng(34.7546, 113.6212)),
+        fence = emptyList(),
+        paceMinSecPerKm = 0,
+        paceMaxSecPerKm = 0,
+        validFromHour = 0,
+        validToHour = 0,
+        maxDistancePerRunM = 0,
+        dailyRunLimit = 0,
+        faceWindow = null,
+        runUuid = RUN_UUID,
+        issuedPoints = listOf(
+            issued(70201, "点位一", 34.7546, 113.6208, fixed = 1, position = 1),
+            issued(70204, "点位四", 34.7546, 113.6212, fixed = 0, position = 4),
+        ),
+    )
+
+    /** One raw `pointsResModels` entry (fixture `policy/five_point.json` shape). */
+    private fun issued(id: Int, name: String, lat: Double, lng: Double, fixed: Int, position: Int): IssuedPoint {
+        val raw = Json.parseToJsonElement(
+            """{"id":$id,"pointName":"$name","lat":$lat,"lng":$lng,""" +
+                """"isFixed":$fixed,"position":$position,"flag":0,"state":0}""",
+        ).jsonObject
+        return IssuedPoint(lat, lng, raw)
+    }
+
     private fun flowDispatcher(serverMs: Long): Dispatcher = object : Dispatcher() {
         override fun dispatch(request: RecordedRequest): MockResponse = when {
             request.path!!.startsWith("/api/v3/getserver/gmttime") ->
@@ -378,6 +434,9 @@ class RunUploaderTest {
 
     private companion object {
         val TOKEN = Token("session-value", "90001", "55001", null)
+
+        /** The run-scoped uuid every stage must share (issuance -> OBS -> settlement). */
+        const val RUN_UUID = "0f8c1b7e-5a2d-4c31-9c6f-2b9e7d5a4111"
 
         val OBS_PAYLOAD_KEYS = setOf(
             "rrid", "uid", "uuid", "run_data", "step_freq_json", "speed_json",

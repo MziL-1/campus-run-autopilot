@@ -2,6 +2,7 @@ package dev.campusrun.core.upload
 
 import dev.campusrun.core.config.ProtocolParams
 import dev.campusrun.core.crypto.Signer
+import dev.campusrun.core.policy.IssuedPoint
 import dev.campusrun.core.policy.LatLng
 import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.track.Geo
@@ -14,8 +15,10 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import kotlin.math.floor
+import kotlin.math.roundToInt
 
 /**
  * 31-field settlement request assembly, ported from upstream
@@ -70,11 +73,13 @@ import kotlin.math.floor
  * byte-identical to upstream `running/config.py` `SPORT_STATIC_SALT`
  * (`2slhe02lsfiwowlcixisla_sls-_slaor`).
  *
- * `fivePointJson` rebuilds the sportType=1 envelope of builder.py:210-219 from
- * `policy.requiredPoints` (`isFixed=1`) + `policy.optionalPoints` (`isFixed=0`) — the
- * upstream fence `passPoints` split — with `runAreaId=-1` (upstream builder default;
- * the live area id is not in the model). Point names are the upstream default
- * `P_{n}` because [RunPolicy] keeps coordinates only.
+ * [fivePointJson] builds the sportType=1 envelope of builder.py:210-219: the server's
+ * own issued entries when [RunPolicy.issuedPoints] is present (the five-point API path,
+ * upstream `FivePoint.to_dict`), the `requiredPoints`/`optionalPoints` coordinate
+ * reconstruction otherwise, `runAreaId=-1` (upstream builder default; the live area id
+ * is not in the model) and `geoFencesJson:"[]"` for a school without fences
+ * (builder.py:217-218). The SAME string feeds the `fivePointJson` body field here and
+ * the OBS `fixed_point_json` (builder.py:284) — see [fivePointJson].
  */
 object Settlement {
 
@@ -189,6 +194,62 @@ object Settlement {
      */
     private fun averagePaceMilli(totals: TrackTotals): Int =
         pyRound(totals.durationSec * 1_000_000.0 / (60.0 * totals.totalDis)).toInt()
+
+    /**
+     * Upstream `fivePointJson` sportType=1 envelope (builder.py:210-219): the SAME string
+     * the save/record body carries AND the string [RunUploader] gzips into the OBS
+     * `fixed_point_json` (builder.py:284 — upstream builds ONE `five_pt_json` value and
+     * consumes it twice, so the two can never diverge).
+     *
+     * - [RunPolicy.issuedPoints] non-empty (the five-point API path): re-emit the
+     *   server's own entries exactly the way upstream's `FivePoint.to_dict` does
+     *   (running/models.py:38-48) — the `raw` subset (`id,flag,state,glat,glon,glng`,
+     *   the key tuple of builder.py:94) first, then `lat, lon, isFixed, isPass:true,
+     *   pointName, position` — preserving the server's names, positions and ORDER
+     *   instead of the self-invented `P_n` numbering this port used to send.
+     * - Otherwise (fence `passPoints` path): the coordinate-only reconstruction, because
+     *   [RunPolicy] keeps no raw entries there (documented approximation; the live school
+     *   has no `passPoints` at all).
+     * - `geoFencesJson` follows builder.py:217-218 with client.py:180's call: production
+     *   always passes the fence list, so a school with no `geoFences` (the live school)
+     *   carries the literal `"[]"`. When the school DOES advertise a polygon we cannot
+     *   rebuild upstream's raw fence objects from [RunPolicy.fence], so the key is
+     *   omitted — builder's own `geo_fences_json=None` path, which appends nothing.
+     */
+    fun fivePointJson(policy: RunPolicy): String {
+        val inner = if (policy.issuedPoints.isNotEmpty()) {
+            buildJsonArray {
+                policy.issuedPoints.forEachIndexed { index, issued ->
+                    add(issuedPointJson(issued, index))
+                }
+            }.toString()
+        } else {
+            val points = policy.requiredPoints.map { it to 1 } + policy.optionalPoints.map { it to 0 }
+            buildJsonArray {
+                points.forEachIndexed { index, (point, fixed) ->
+                    add(
+                        buildJsonObject {
+                            put("lat", point.lat)
+                            put("lon", point.lng)
+                            put("isFixed", fixed)
+                            put("isPass", true) // upstream marks every checkpoint passed
+                            put("pointName", "P_${index + 1}")
+                            put("position", index + 1)
+                        },
+                    )
+                }
+            }.toString()
+        }
+        return buildJsonObject {
+            put("useZip", false)
+            put("fivePointJson", inner)
+            put("runAreaId", -1)
+            put("freedomShowFence", false)
+            // Append rule (builder.py:217-218): only when the fence list is known — and
+            // the live school's list is empty, i.e. the upstream literal "[]".
+            if (policy.fence.isEmpty()) put("geoFencesJson", "[]")
+        }.toString()
+    }
 }
 
 /** Derived run totals shared with the OBS payload ([RunUploader]). */
@@ -238,31 +299,6 @@ internal fun allLocJson(track: List<TrackPoint>, startTimeMs: Long): String =
             )
         }
     }.toString()
-
-/** Upstream `fivePointJson` sportType=1 envelope (builder.py:210-219). */
-internal fun fivePointJson(policy: RunPolicy): String {
-    val points = policy.requiredPoints.map { it to 1 } + policy.optionalPoints.map { it to 0 }
-    val inner = buildJsonArray {
-        points.forEachIndexed { index, (point, fixed) ->
-            add(
-                buildJsonObject {
-                    put("lat", point.lat)
-                    put("lon", point.lng)
-                    put("isFixed", fixed)
-                    put("isPass", true) // upstream marks every checkpoint passed
-                    put("pointName", "P_${index + 1}")
-                    put("position", index + 1)
-                },
-            )
-        }
-    }.toString()
-    return buildJsonObject {
-        put("useZip", false)
-        put("fivePointJson", inner)
-        put("runAreaId", -1)
-        put("freedomShowFence", false)
-    }.toString()
-}
 
 /** Upstream `time_buckets` distance buckets (10 s, integer-division arithmetic). */
 internal fun speedBuckets(totals: TrackTotals, startTimeMs: Long): JsonArray =
@@ -338,6 +374,45 @@ internal fun pyRound(value: Double): Long {
         whole % 2 == 0L -> whole
         else -> whole + 1
     }
+}
+
+/**
+ * Upstream `FivePoint.to_dict()` (running/models.py:38-48) over one raw five-point
+ * issuance entry: the `raw` subset first (the key tuple of builder.py:94), then the six
+ * explicit fields — `lat`, `lon`, `isFixed`, `isPass`, `pointName`, `position`. The
+ * server's own name/position/isFixed survive untouched; only absent keys fall back to
+ * the upstream defaults (`P_{n}` name, `idx + 1` position, `isFixed` = 1).
+ */
+private fun issuedPointJson(issued: IssuedPoint, index: Int): JsonObject {
+    val raw = issued.raw
+    return buildJsonObject {
+        UPSTREAM_RAW_POINT_KEYS.forEach { key ->
+            if (raw.containsKey(key)) put(key, raw.getValue(key))
+        }
+        put("lat", issued.lat)
+        put("lon", issued.lng)
+        put("isFixed", raw.intContent("isFixed") ?: 1)
+        put("isPass", true) // upstream marks every checkpoint passed
+        // Upstream builder reads `name or pointName` (builder.py:92), and GeoPoint has
+        // already normalised `name` from `pointName` (policy/models.py:93) — so the
+        // server's pointName wins, then `name`, then the P_{n} default.
+        put("pointName", raw.stringContent("pointName") ?: raw.stringContent("name") ?: "P_${index + 1}")
+        put("position", raw.intContent("position") ?: index + 1)
+    }
+}
+
+/** Upstream `FivePoint.raw` key subset — `running/builder.py:94`. */
+private val UPSTREAM_RAW_POINT_KEYS = listOf("id", "flag", "state", "glat", "glon", "glng")
+
+/** Present-but-blank/non-scalar is treated as absent; null returns null. */
+private fun JsonObject.stringContent(key: String): String? =
+    (this[key] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+
+/** Integer content tolerant of `1.0`-style JSON numbers; absent/non-numeric returns null. */
+private fun JsonObject.intContent(key: String): Int? {
+    val primitive = this[key] as? JsonPrimitive ?: return null
+    return primitive.content.toIntOrNull()
+        ?: primitive.content.toDoubleOrNull()?.takeIf { it.isFinite() }?.roundToInt()
 }
 
 private const val SIGN_FIELD_COUNT = 31

@@ -19,6 +19,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import kotlin.math.cos
 
 /**
  * One-shot run pipeline tests (brief Step 1):
@@ -373,20 +374,30 @@ class RunViewModelTest {
     )
 
     /**
-     * Two samples spanning [distanceM] metres of equatorial longitude over [durationSec]
-     * seconds — path length ≈ distance, mean pace = duration/distance (374 s/km for the
-     * default 2030 m / 760 s, inside the 180–600 window).
+     * Two samples spanning [distanceM] metres eastward from the issued-checkpoint
+     * cluster ([LIVE_CHECKPOINTS]) over [durationSec] seconds — path length ≈ distance,
+     * mean pace = duration/distance (374 s/km for the default 2030 m / 760 s, inside the
+     * 180–600 window). The start sample sits ON the checkpoint cluster, so this 2-sample
+     * fake track satisfies the all-issued-point gate exactly like a real 1 Hz track does
+     * (the validator measures distance to SAMPLES).
      */
-    private fun track(distanceM: Int, durationSec: Int): List<TrackPoint> = listOf(
-        TrackPoint(lat = 0.0, lng = 0.0, elapsedSec = 0, speedMps = 2.67, stepRateHz = 166.0),
-        TrackPoint(
-            lat = 0.0,
-            lng = distanceM / METRES_PER_DEGREE_LNG,
-            elapsedSec = durationSec,
-            speedMps = 2.67,
-            stepRateHz = 166.0,
-        ),
-    )
+    private fun track(distanceM: Int, durationSec: Int): List<TrackPoint> {
+        val start = LIVE_CHECKPOINTS.first()
+        return listOf(
+            TrackPoint(lat = start.lat, lng = start.lng, elapsedSec = 0, speedMps = 2.67, stepRateHz = 166.0),
+            TrackPoint(
+                lat = start.lat,
+                lng = start.lng + distanceM / metresPerDegreeLng(start.lat),
+                elapsedSec = durationSec,
+                speedMps = 2.67,
+                stepRateHz = 166.0,
+            ),
+        )
+    }
+
+    /** Metres per degree of longitude at [lat] (local equirectangular scale). */
+    private fun metresPerDegreeLng(lat: Double): Double =
+        METRES_PER_DEGREE_LAT * cos(Math.toRadians(lat))
 
     private class FakeRunStages(
         private val policy: RunPolicy,
@@ -421,7 +432,7 @@ class RunViewModelTest {
             return track
         }
 
-        override fun upload(token: Token, track: List<TrackPoint>): UploadHandle {
+        override fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle {
             uploadCalls += 1
             return UploadHandle(
                 uid = "12345678",
@@ -455,10 +466,15 @@ class RunViewModelTest {
             Thread(runnable, "run-test").apply { isDaemon = true }
         }
 
-        const val METRES_PER_DEGREE_LNG = 111_194.9266
+        const val METRES_PER_DEGREE_LAT = 111_194.9266
 
-        /** The live school's issued five-point answer: no server polygon, checkpoints only. */
-        val LIVE_CHECKPOINTS = List(5) { index -> LatLng(34.7546 + index * 0.0004, 113.6208) }
+        /**
+         * The live school's issued five-point answer: no server polygon, checkpoints
+         * only — a tight cluster (≈5.5 m apart, ≈22 m across) so the 2-sample fake
+         * [track] passes every issued point inside the 50 m gate radius, exactly as the
+         * synthesizer's pinned route would.
+         */
+        val LIVE_CHECKPOINTS = List(5) { index -> LatLng(34.7546 + index * 0.00005, 113.6208) }
 
         /** 2025-10-09 12:00 +08 — always an earlier day than "now" in these tests. */
         const val PAST_MS = 1_760_000_000_000L

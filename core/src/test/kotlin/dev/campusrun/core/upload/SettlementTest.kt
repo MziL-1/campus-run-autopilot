@@ -1,6 +1,7 @@
 package dev.campusrun.core.upload
 
 import dev.campusrun.core.config.ProtocolParams
+import dev.campusrun.core.policy.IssuedPoint
 import dev.campusrun.core.policy.LatLng
 import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.track.TrackPoint
@@ -222,6 +223,46 @@ class SettlementTest {
         assertEquals(100, body.getValue("totalTime").jsonPrimitive.int)
     }
 
+    /**
+     * Root cause 1 (retro-anomaly diagnosis): the envelope must re-emit the SERVER's
+     * issued entries — `pointName`/`position`/`isFixed`/`id`/`flag`/`state`/`glat`/
+     * `glon` preserved, server order kept — instead of the old self-invented `P_n`
+     * numbering, and it must carry the `geoFencesJson` append of builder.py:217-218.
+     */
+    @Test
+    fun `fivePointJson re-emits the issued five-point entries verbatim`() {
+        val envelope = Json.parseToJsonElement(Settlement.fivePointJson(issuedPolicy())).jsonObject
+
+        assertEquals("false", envelope.getValue("useZip").jsonPrimitive.content)
+        assertEquals(-1, envelope.getValue("runAreaId").jsonPrimitive.content.toInt())
+        assertEquals(
+            "[]",
+            envelope.getValue("geoFencesJson").jsonPrimitive.content,
+            "a school with no geoFences appends the upstream empty list (client.py:180)",
+        )
+
+        val inner = Json.parseToJsonElement(envelope.getValue("fivePointJson").jsonPrimitive.content).jsonArray
+        assertEquals(2, inner.size)
+        val required = inner[0].jsonObject
+        // Upstream FivePoint.to_dict order: the raw subset first, then the six fields.
+        assertEquals(
+            listOf("id", "flag", "state", "glat", "glon", "lat", "lon", "isFixed", "isPass", "pointName", "position"),
+            required.keys.toList(),
+        )
+        assertEquals("点位一", required.getValue("pointName").jsonPrimitive.content)
+        assertEquals(1, required.getValue("position").jsonPrimitive.content.toInt())
+        assertEquals(1, required.getValue("isFixed").jsonPrimitive.content.toInt())
+        assertEquals(70201, required.getValue("id").jsonPrimitive.content.toInt())
+        assertEquals(34.7546, required.getValue("lat").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals(113.6208, required.getValue("lon").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals("true", required.getValue("isPass").jsonPrimitive.content)
+        assertEquals(
+            0,
+            inner[1].jsonObject.getValue("isFixed").jsonPrimitive.content.toInt(),
+            "an optional issued entry keeps isFixed=0",
+        )
+    }
+
     // --- fixtures reconstructed from the golden `inputs` block (single source of truth) ---
 
     private fun track(): List<TrackPoint> {
@@ -244,6 +285,42 @@ class SettlementTest {
             startTimeMs = spec.getValue("startTimeMs").jsonPrimitive.long,
             stopTimeMs = spec.getValue("stopTimeMs").jsonPrimitive.long,
         )
+    }
+
+    /** Two issued entries shaped like `pointsResModels` (fixture policy/five_point.json). */
+    private fun issuedPolicy(): RunPolicy = RunPolicy(
+        requiredPoints = listOf(LatLng(34.7546, 113.6208)),
+        optionalPoints = listOf(LatLng(34.7546, 113.6212)),
+        fence = emptyList(),
+        paceMinSecPerKm = 0,
+        paceMaxSecPerKm = 0,
+        validFromHour = 0,
+        validToHour = 0,
+        maxDistancePerRunM = 0,
+        dailyRunLimit = 0,
+        faceWindow = null,
+        runUuid = "0b9c2f8e-4b6a-4f1e-9d2c-7a5e3f1b8c4d",
+        issuedPoints = listOf(
+            issuedPoint(70201, "点位一", 34.7546, 113.6208, fixed = 1, position = 1),
+            issuedPoint(70204, "点位四", 34.7546, 113.6212, fixed = 0, position = 4),
+        ),
+    )
+
+    /** One raw `pointsResModels` entry, kept verbatim the way PolicyClient does. */
+    private fun issuedPoint(
+        id: Int,
+        name: String,
+        lat: Double,
+        lng: Double,
+        fixed: Int,
+        position: Int,
+    ): IssuedPoint {
+        val raw = Json.parseToJsonElement(
+            """{"id":$id,"pointName":"$name","lat":$lat,"lng":$lng,""" +
+                """"isFixed":$fixed,"position":$position,"flag":0,"state":0,""" +
+                """"glat":${lat + 0.00002},"glon":${lng + 0.00002}}""",
+        ).jsonObject
+        return IssuedPoint(lat, lng, raw)
     }
 
     private fun policy(): RunPolicy {

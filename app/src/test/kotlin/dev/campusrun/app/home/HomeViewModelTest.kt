@@ -734,7 +734,7 @@ class HomeViewModelTest {
         override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> =
             emptyList()
 
-        override fun upload(token: Token, track: List<TrackPoint>): UploadHandle = UploadHandle(
+        override fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle = UploadHandle(
             uid = "12345678",
             unid = "90001",
             uuid = "00000000-0000-0000-0000-000000000000",

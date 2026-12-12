@@ -369,7 +369,7 @@ internal fun executeRun(
         )
     }
 
-    val handle = RunUploader(api, NetSecKit, Signer, timeSync).uploadTrack(token, track) // stage: upload
+            val handle = RunUploader(api, NetSecKit, Signer, timeSync).uploadTrack(token, track, policy) // stage: upload
     log("upload: OBS push accepted, uuid ${handle.uuid}")
 
     val body = Json.parseToJsonElement(

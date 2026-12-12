@@ -270,11 +270,60 @@ class PolicyClientTest {
         assertEquals(90001, checkpoint.getValue("selectedUnid").jsonPrimitive.content.toInt())
         assertEquals(-1, checkpoint.getValue("runAreaId").jsonPrimitive.content.toInt())
         assertEquals("", checkpoint.getValue("runec").jsonPrimitive.content)
-        assertEquals(36, checkpoint.getValue("uuid").jsonPrimitive.content.length)
+        // ONE run-scoped uuid: the issuance request carries exactly what fetch() minted
+        // upstream-side at running/client.py:131 (policy/client.py:117 sends it).
+        assertEquals(policy.runUuid, checkpoint.getValue("uuid").jsonPrimitive.content)
+                assertEquals(36, policy.runUuid.length, "the run uuid must be a uuid4 string")
         assertEquals(
             "45732c140c185c94e096316a297a6065",
             checkpoint.getValue("sign").jsonPrimitive.content,
         )
+    }
+
+    @Test
+    fun `fetch preserves the raw five-point entries and the run uuid for the envelope`() {
+        // The real-shaped five-point answer (policy/five_point.json, PII-dummied): the
+        // settlement/OBS envelope must re-emit the SERVER's identity, so the raw entries
+        // travel alongside the LatLng split (upstream GeoPoint.raw -> FivePoint.raw).
+        val paths = mutableListOf<String>()
+        val api = apiServing(
+            mapOf(
+                "/api/v70103/runModePolicy" to policyEnvelope(fixtureText("run_mode_policy.json")),
+                "/api/v1/getGeoFenceForRun" to fixtureText("geo_fence.json"),
+                "/api/v560/get/1/distance/2000" to fixtureText("five_point.json"),
+            ),
+            paths,
+        )
+
+        val policy = PolicyClient(api).fetch(Token("session-value", "uid-42", "90001", null), mode = 1)
+
+        assertEquals(5, policy.issuedPoints.size, "every issued entry must survive parsing")
+        assertEquals(3, policy.requiredPoints.size, "isFixed=1 entries are required")
+        assertEquals(2, policy.optionalPoints.size, "isFixed=0 entries are optional")
+        assertEquals(
+            listOf("点位一", "点位二", "点位三", "点位四", "点位五"),
+            policy.issuedPoints.map { it.raw.getValue("pointName").jsonPrimitive.content },
+            "server order and server point names must be preserved verbatim",
+        )
+        assertEquals(
+            listOf(1, 2, 3, 4, 5),
+            policy.issuedPoints.map { it.raw.getValue("position").jsonPrimitive.content.toInt() },
+            "the server's own position values, not a renumbering",
+        )
+        assertEquals(
+            listOf(1, 1, 1, 0, 0),
+            policy.issuedPoints.map { it.raw.getValue("isFixed").jsonPrimitive.content.toInt() },
+        )
+        // Raw identity fields the envelope re-emits (upstream builder.py:94 subset).
+        val first = policy.issuedPoints.first().raw
+        assertEquals(70201, first.getValue("id").jsonPrimitive.content.toInt())
+        assertEquals(0, first.getValue("flag").jsonPrimitive.content.toInt())
+        assertEquals(0, first.getValue("state").jsonPrimitive.content.toInt())
+        assertTrue(first.containsKey("glat"), "glat must be kept: $first")
+        assertTrue(first.containsKey("glon"), "glon must be kept: $first")
+        assertEquals(34.7546, policy.issuedPoints.first().lat, 0.0)
+        assertEquals(113.6208, policy.issuedPoints.first().lng, 0.0)
+        assertTrue(policy.runUuid.isNotBlank(), "fetch must mint the run-scoped uuid")
     }
 
     @Test

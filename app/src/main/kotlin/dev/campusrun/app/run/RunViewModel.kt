@@ -83,7 +83,7 @@ interface RunStages {
 
     fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint>
 
-    fun upload(token: Token, track: List<TrackPoint>): UploadHandle
+    fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle
 
     /** Settlement body → `save/record`; returns the server `rrid`/`id` when present. */
     fun settle(policy: RunPolicy, track: List<TrackPoint>, handle: UploadHandle): String?
@@ -282,7 +282,7 @@ class RunViewModel(
 
             if (abortIfLoggedOut(startEpoch, "未上传")) return
             submissionAttempted = true
-            val handle = stages.upload(token, track)
+            val handle = stages.upload(token, track, policy)
             log("upload: OBS push accepted, uuid ${handle.uuid}")
 
             // The record is created here: a logout that landed while the upload was on
@@ -459,8 +459,8 @@ class CoreRunStages(
     override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> =
         TrackSynthesizer.synthesize(policy, distanceM, durationSec, seed)
 
-    override fun upload(token: Token, track: List<TrackPoint>): UploadHandle =
-        RunUploader(api, NetSecKit, Signer, timeSync).uploadTrack(token, track)
+    override fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle =
+        RunUploader(api, NetSecKit, Signer, timeSync).uploadTrack(token, track, policy)
 
     override fun settle(policy: RunPolicy, track: List<TrackPoint>, handle: UploadHandle): String? {
         val body = Json.parseToJsonElement(

@@ -3,6 +3,7 @@ package dev.campusrun.core.upload
 import dev.campusrun.core.api.ApiClient
 import dev.campusrun.core.crypto.NetSecKit
 import dev.campusrun.core.crypto.Signer
+import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.track.TrackPoint
@@ -26,7 +27,6 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
 import java.util.Locale
-import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 
@@ -37,7 +37,9 @@ import java.util.zip.GZIPOutputStream
  * @param uid `uid` request header / settlement `uid` field (upstream `BaseNetSecClient.uid`).
  * @param unid campus/organisation id -> settlement `selectedUnid` (upstream
  *   `int(self.unid or 0)` in `running/client.py`).
- * @param uuid run uuid (`str(uuid.uuid4())` upstream), also the OBS object key stem.
+ * @param uuid the run-scoped uuid of [RunPolicy.runUuid] (upstream mints ONE `run_uuid`
+ *   at `running/client.py:131` and threads it through build/upload/save), also the OBS
+ *   object key stem.
  * @param startTimeMs epoch ms of the first track sample (upstream `start_time_ms`).
  * @param stopTimeMs epoch ms of the last track sample (upstream `stop_time_ms`); always
  *   `startTimeMs + durationSec * 1000` (upstream `consistency.validate_totals`).
@@ -56,7 +58,8 @@ data class UploadHandle(
  *
  * ```text
  * 1. sample server time (TimeSync)      -> stopTime = now+skew, startTime = stop - duration*1000
- * 2. uuid = uuid4(); objectKey = run_data/{yyyyMMddHH}/{uuid}.json   (builder.py:291-292)
+ * 2. uuid = policy.runUuid (minted at the five-point issuance, client.py:131)
+ *    objectKey = run_data/{yyyyMMddHH}/{uuid}.json   (builder.py:291-292)
  * 3. POST /api/obs/temporary/url {bucketName, objectKey, method:"Put", contentType:"text/plain"}
  *      -> {error:10000, data:{signedUrl, actualSignedRequestHeaders}} (data may be a JSON string)
  * 4. PUT signedUrl with the signed headers and the plain gzip-base64 obs_payload JSON
@@ -68,9 +71,12 @@ data class UploadHandle(
  * exactly like upstream's `urllib` PUT — OBS's own auth scheme lives entirely inside the
  * presigned URL + `actualSignedRequestHeaders`, which is the seam Task 9 verifies live.
  *
- * Upstream's `fixed_point_json` is gzip `"[]"`: the checkpoint envelope is only known to
- * [Settlement.buildRequest] (it takes the policy), and the upload happens before the
- * settlement body is built — see the Task 8 report for the live-verification note.
+ * Upstream's `fixed_point_json` is `gzip(five_point_json)`: the SAME envelope string
+ * [Settlement.buildRequest] puts in the save/record body (builder.py:284 gzips the
+ * `five_pt_json` value that builder.py:214-219 built, and client.py feeds both from one
+ * variable). It is therefore handed in by the caller's policy — never `"[]"`, which is
+ * what an empty OBS container used to publish about our runs
+ * (`.superpowers/sdd/retro-anomaly-diagnosis.md` root cause 1).
  */
 class RunUploader(
     val api: ApiClient,
@@ -85,14 +91,31 @@ class RunUploader(
         .writeTimeout(30, TimeUnit.SECONDS)
         .build()
 
-    fun uploadTrack(token: Token, track: List<TrackPoint>): UploadHandle {
+    /**
+     * OBS push for one run. [policy] carries the two run-scoped facts the upload must
+     * share with the rest of the pipeline: [RunPolicy.runUuid] (the uuid minted at the
+     * five-point issuance) and [RunPolicy.issuedPoints], from which [Settlement] builds
+     * the `fivePointJson` envelope that lands in `fixed_point_json`.
+     *
+     * Upstream threads ONE value through this whole flow — `run_uuid` at
+     * `running/client.py:131` → builder `uuid_str` (`:156` / `builder.py:64`) → OBS
+     * object key (`builder.py:292`) + OBS payload uuid (`:279`) + save/record `uuid`
+     * (`:268`); this method refuses to invent a second one.
+     */
+    fun uploadTrack(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle {
         // The token is the request identity (same contract as PolicyClient/HistoryClient).
         api.setCredentials(token.uid, token.value)
+
+        // Fail closed: a blank uuid would mean the point issuance and the record cannot
+        // be linked — the exact checkpoint-evidence gap this pipeline closes.
+        require(policy.runUuid.isNotBlank()) {
+            "runUuid must be threaded from the five-point issuance (PolicyClient.fetch), got blank"
+        }
 
         val totals = deriveTotals(track)
         val stopTimeMs = System.currentTimeMillis() + timeSync.serverOffsetMs()
         val startTimeMs = stopTimeMs - totals.durationSec * 1000L
-        val uuid = UUID.randomUUID().toString()
+        val uuid = policy.runUuid
         val objectKey = "run_data/${hourOf(startTimeMs)}/$uuid.json"
 
         val credential = api.post(
@@ -109,7 +132,11 @@ class RunUploader(
             ?: throw IOException("OBS credential response has no signedUrl: $info")
         val signedHeaders = signedHeaders(info)
 
-        putToObs(signedUrl, signedHeaders, obsPayload(token.uid, uuid, track, totals, startTimeMs))
+        putToObs(
+            signedUrl,
+            signedHeaders,
+            obsPayload(token.uid, uuid, track, totals, startTimeMs, Settlement.fivePointJson(policy)),
+        )
 
         return UploadHandle(token.uid, token.unid, uuid, startTimeMs, stopTimeMs)
     }
@@ -171,6 +198,7 @@ class RunUploader(
         track: List<TrackPoint>,
         totals: TrackTotals,
         startTimeMs: Long,
+        fivePointJson: String,
     ): JsonObject = buildJsonObject {
         put("rrid", gzipBase64(""))
         put("uid", gzipBase64(uid))
@@ -179,7 +207,9 @@ class RunUploader(
         put("step_freq_json", gzipBase64(stepBuckets(totals, startTimeMs).toString()))
         put("speed_json", gzipBase64(speedBuckets(totals, startTimeMs).toString()))
         put("segment_json", gzipBase64("[]"))
-        put("fixed_point_json", gzipBase64("[]"))
+        // builder.py:284 gzips the SAME five_pt_json the save/record body carries — the
+                // checkpoint envelope the server rebuilds record details FROM (jsonFromObs).
+        put("fixed_point_json", gzipBase64(fivePointJson))
         put("runFaceCheck", gzipBase64(""))
         put("extension_json", gzipBase64(""))
         put("laps_json", gzipBase64(""))
