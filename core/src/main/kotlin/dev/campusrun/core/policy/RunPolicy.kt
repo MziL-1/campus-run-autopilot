@@ -109,4 +109,15 @@ data class RunPolicy(
      * keep the coordinate-only reconstruction — there are no raw entries to preserve.
      */
     val issuedPoints: List<IssuedPoint> = emptyList(),
+    /**
+     * The five-point response's server-issued 开跑时间 (`data.sportStartTime`, epoch ms;
+     * upstream `policy/client.py:180` `self.last_checkpoint_start_time =
+     * data.get("sportStartTime")` — captured and carried, neverre-derived). `null` when
+     * the school does not send it. The run timeline reconciles it withthe pre-flight
+     * anchor as a forward-only, sanity-capped push
+     * (`SessionTimeline.startRunWindow`): it can never backdate a record pastthe
+     * issuance that produced it, and `stopTime - startTime` stays
+     * `durationSec * 1000` either way (diagnosis§1 row 12, batch-1 deferral).
+     */
+    val sportStartTimeMs: Long? = null,
 )

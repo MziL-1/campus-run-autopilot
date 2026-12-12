@@ -39,7 +39,11 @@ data class TrackPoint(
  * Synthesizes a plausible, risk-controlled run track from a [RunPolicy] (spec C2, §5.5):
  *
  * - **Route** — a seeded wavy ellipse loop inscribed in the fence polygon. EVERY issued
- *   point pins its nearest free slot — `requiredPoints` ∪ `optionalPoints` ∪ raw
+ *   point pins a loop slot, and slots are assigned in the DECLARED order of
+ *`fivePointJson` (diagnosis §1 row 17: first visits follow slot-index order, so a
+ *   nearest-free-slot sweep passed checkpoints in ANGLE order while the envelope
+ *   declares the server's `position` — the type 9 「按顺序通过所有点位」 recheck reads
+ *   both). The pin set is `requiredPoints` ∪ `optionalPoints` ∪ raw
  *   [RunPolicy.issuedPoints] coordinates (batch-1 gate: upstream `check_track` and the
  *   server's type 9 rule demand passage of all issued points, `isFixed=0` included), so
  *   the path passes exactly through each of them. The loop scale is bisected until the
@@ -139,8 +143,19 @@ private const val DWELL_DEPTH_MAX = 0.22
         // all-points attempt; taking the union here makes the synthesizer itself robust
         // for any caller (the required-only fallback now pins optional points too, so
         // the gate's isFixed=0 leg can never be starved of geometry).
-        val pinTargets = (
-            policy.requiredPoints +policy.optionalPoints +
+        //
+        // ORDER matters (retro-anomaly diagnosis §1 row 17): `Settlement.fivePointJson`
+        // publishes the server's own `position` sequence, so the pin list starts with the
+        // DECLARED order — raw five-point entries when the school issued them (exactly
+        // the list the envelope publishes), otherwise required-then-optional — and the
+        // union only appends points the envelope does not carry.
+        val declaredOrder = if (policy.issuedPoints.isNotEmpty()) {
+            policy.issuedPoints.map { LatLng(it.lat, it.lng) }
+        } else {
+            policy.requiredPoints + policy.optionalPoints
+        }
+        val pinTargets =(
+            declaredOrder + policy.requiredPoints + policy.optionalPoints +
                 policy.issuedPoints.map { LatLng(it.lat, it.lng) }
             ).distinct()
         require(pinTargets.size <= SLOT_COUNT) {
@@ -198,24 +213,29 @@ private const val DWELL_DEPTH_MAX = 0.22
             Vec2(halfWidthM * 0.99 * cos(th) * r, halfHeightM * 0.99 * sin(th) * r)
         }
 
-        // Pin each issued point to its nearest free slot: the route passes through it.
+
+        // Pin each issued point to a slot the loop passes through, IN DECLARED ORDER
+        // (retro-anomaly diagnosis row 17): first visits around the loop follow
+        // slot-index order, so rank r's pin must sit at a HIGHER slot index than rank
+        // r-1's - otherwise the track passes the checkpoints in ANGLE order while
+        // `fivePointJson` declares the server's `position`, the exact mismatch a
+        // server-side type-9 recheck (type9 "pass all points in order") flips. Among
+        // the monotone assignments, assignDeclaredOrderSlots picks the one whose pins
+        // sit CLOSEST to their own loop angles, so the chords the declared order forces
+        // stay as short as the geometry allows (the vertex is the pin's exact
+        // coordinate either way; only the edges to the unpinned ring pay for an
+        // off-angle pin).
         val pinnedSlots = arrayOfNulls<Vec2>(SLOT_COUNT)
         val pinIndexBySlot = IntArray(SLOT_COUNT) { -1 }
-        pinTargets.forEachIndexed { pinIndex, target ->
-            val local = frame.toLocal(target)
-            val wanted = atan2(local.y, local.x)
-            var best = -1
-            var bestDelta = Double.MAX_VALUE
-            for (i in 0 until SLOT_COUNT) {
-                if (pinnedSlots[i] != null) continue
-                val delta = abs(angularDistance(slotAngles[i], wanted))
-                if (delta <bestDelta) {
-                    bestDelta = delta
-                    best = i
-                }
-            }
-            pinnedSlots[best] = local
-            pinIndexBySlot[best] = pinIndex
+        assignDeclaredOrderSlots(
+            wantedAngles = DoubleArray(pinTargets.size) { index ->
+                val local = frame.toLocal(pinTargets[index])
+                atan2(local.y, local.x)
+            },
+            slotAngles = slotAngles,
+        ).forEachIndexed { pinIndex, slot ->
+            pinnedSlots[slot] = frame.toLocal(pinTargets[pinIndex])
+            pinIndexBySlot[slot] = pinIndex
         }
 
         // Per-lap seeded inward shrink of unpinned slots (drawn for every lap/slot up
@@ -415,6 +435,75 @@ fun findMaxScale(laps: Int): Double {
         route += vertex(0, 0)
         return route
     }
+    /**
+     * Slot assignment that makes the loop's FIRST-VISIT order match the DECLARED
+     * checkpoint order (retro-anomaly diagnosis §1 row 17): the loop sweeps slots in
+     * index order, so rank r must land on a strictly higher slot than rank r-1 —
+     * otherwise the track passes the checkpoints in ANGLE order while
+     * `Settlement.fivePointJson` declares the server's `position`, and a server-side
+     * type-9 recheck of OBS `run_data` + `fixed_point_json` can flip 「按顺序通过所有
+     * 点位」. Among all monotone assignments this dynamic program returns the one that
+     * minimises the TOTAL angular deviation of the pins from their own loop angles
+     * (O(n * SLOT_COUNT^2); n ≤ SLOT_COUNT, so it always has a feasible solution—
+     * pin i is confined to `[i, SLOT_COUNT - 1 - (n - 1 - i)]`).
+     *
+* @param wantedAngles pins' angles (atan2 of their local-frame coordinates), in
+     *   DECLARED order.
+     * @param slotAngles the loop's slot angles (theta0 + 2π·i/SLOT_COUNT).
+     * @return one distinct slot index per pin, strictly increasing.
+     */
+    internal fun assignDeclaredOrderSlots(
+        wantedAngles: DoubleArray,
+        slotAngles: DoubleArray,
+    ): IntArray {
+        val count = wantedAngles.size
+        val slots = slotAngles.size
+        require(count <= slots) { "issued points ($count) exceed loop capacity ($slots)" }
+        if (count == 0) return IntArray(0)
+
+        // cost[i][j]: best total deviation of pins 0..i with pin i ON slot j.
+        val cost = Array(count) { DoubleArray(slots) { Double.POSITIVE_INFINITY } }
+        val from = Array(count) { IntArray(slots) { -1 } }
+        for (i in 0 until count) {
+            val first = i // one distinct slot per earlier pin
+            val last = slots - 1 - (count - 1 - i) // leave room for the pins after i
+            for (j in first..last) {
+                val deviation = abs(angularDistance(slotAngles[j], wantedAngles[i]))
+                if (i == 0) {
+                    cost[i][j] = deviation
+                    continue
+                }
+                var bestPrevious = Double.POSITIVE_INFINITY
+                var bestSlot = -1
+                for (k in first - 1 until j) {
+                    if (cost[i - 1][k] < bestPrevious) {
+                        bestPrevious = cost[i - 1][k]
+                        bestSlot = k
+                    }
+                }
+                if (bestSlot >= 0) {
+                    cost[i][j] = bestPrevious + deviation
+                    from[i][j] = bestSlot
+                }
+            }
+        }
+
+        var slot = -1
+        var best = Double.POSITIVE_INFINITY
+        for(j in count - 1 until slots) {
+            if (cost[count - 1][j] < best) {
+                best = cost[count - 1][j]
+                slot = j
+            }
+        }
+        val assignment = IntArray(count)
+        for (i in count - 1 downTo 0) {
+            assignment[i] = slot
+            slot = from[i][slot]
+        }
+        return assignment
+    }
+
 
     /** True when every vertex and every ~8 m edge sample of [route] is inside [fence]. */
     private fun validRoute(route: List<Vec2>, frame: Frame, fence: List<LatLng>): Boolean {

@@ -4,6 +4,7 @@ import dev.campusrun.core.api.ApiClient
 import dev.campusrun.core.crypto.NetSecKit
 import dev.campusrun.core.crypto.Signer
 import dev.campusrun.core.policy.RunPolicy
+import dev.campusrun.core.session.RunWindow
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.track.TrackPoint
@@ -57,7 +58,10 @@ data class UploadHandle(
  * (`request_obs_upload_url` + `upload_to_obs`, called by `execute_full_run` step 4):
  *
  * ```text
- * 1. sample server time (TimeSync)      -> stopTime = now+skew, startTime = stop - duration*1000
+ * 1. stage the record window: the 5-stage lifecycle hands inits silence-window bounds
+ *    (startTime = pre-flight-complete instant + skew, stopTime = startTime +
+ *    duration*1000); without one this samples server time (TimeSync) the old way —
+ *    stopTime = now+skew, startTime = stop - duration*1000
  * 2. uuid = policy.runUuid (minted at the five-point issuance, client.py:131)
  *    objectKey = run_data/{yyyyMMddHH}/{uuid}.json   (builder.py:291-292)
  * 3. POST /api/obs/temporary/url {bucketName, objectKey, method:"Put", contentType:"text/plain"}
@@ -102,20 +106,44 @@ class RunUploader(
      * object key (`builder.py:292`) + OBS payload uuid (`:279`) + save/record `uuid`
      * (`:268`); this method refuses to invent a second one.
      */
-    fun uploadTrack(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle {
+    fun uploadTrack(
+        token: Token,
+        track: List<TrackPoint>,
+        policy: RunPolicy,
+        /**
+         * The silence window of the 5-stage lifecycle (README:43-47). When the pipeline
+         * hands one in, the record's `[startTime, stopTime]` are taken from IT — the
+         * anchor set the moment pre-flight completed — instead of being backfilled from
+         * the submission instant (retro-anomaly diagnosis §1 row 13: `startTime =
+         * submit - duration` compressed every request into ~4 s of `stopTime`).Without a
+         * window (legacy/offline callers) the pre-lifecycle behaviour is unchanged.
+         */
+        window: RunWindow? =null,
+    ): UploadHandle {
         // The token is the request identity (same contract as PolicyClient/HistoryClient).
         api.setCredentials(token.uid, token.value)
 
-        // Fail closed: a blank uuid would mean the point issuance and the record cannot
+        // Fail closed:a blank uuid would mean the point issuance and the record cannot
         // be linked — the exact checkpoint-evidence gap this pipeline closes.
         require(policy.runUuid.isNotBlank()) {
-            "runUuid must be threaded from the five-point issuance (PolicyClient.fetch), got blank"
+            "runUuidmust be threaded from the five-point issuance (PolicyClient.fetch), got blank"
         }
 
         val totals = deriveTotals(track)
-        val stopTimeMs = System.currentTimeMillis() + timeSync.serverOffsetMs()
-        val startTimeMs = stopTimeMs - totals.durationSec * 1000L
-        val uuid = policy.runUuid
+        val (startTimeMs, stopTimeMs) = if (window != null) {
+            // stop - start == durationSec * 1000 holds BY CONSTRUCTION (RunWindow's
+            // require),and the track must be the one the window was opened for —
+            // Settlement re-checks the same identity before signing.
+            require(window.durationSec == totals.durationSec) {
+                "run window ${window.durationSec}s does not match the track " +
+                    "${totals.durationSec}s — the window and the track must share one anchor"
+            }
+            window.startTimeMs to window.stopTimeMs
+        } else {
+            val stop = System.currentTimeMillis() + timeSync.serverOffsetMs()
+            (stop - totals.durationSec * 1000L) to stop
+        }
+        val uuid= policy.runUuid
         val objectKey = "run_data/${hourOf(startTimeMs)}/$uuid.json"
 
         val credential = api.post(

@@ -11,18 +11,27 @@ import dev.campusrun.core.policy.LatLng
 import dev.campusrun.core.policy.PolicyClient
 import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.policy.RunPolicyValidator
+import dev.campusrun.core.profile.ProfileClient
+import dev.campusrun.core.session.SessionClock
+import dev.campusrun.core.session.SessionStage
+import dev.campusrun.core.session.SessionTimeline
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
+import dev.campusrun.core.session.WallClock
 import dev.campusrun.core.track.TrackSynthesizer
+import dev.campusrun.core.telemetry.RunRefreshClient
+import dev.campusrun.core.telemetry.TelemetryClient
 import dev.campusrun.core.upload.HistoryClient
 import dev.campusrun.core.upload.RunRecord
 import dev.campusrun.core.upload.RunUploader
+import dev.campusrun.core.upload.SemesterSummaryClient
 import dev.campusrun.core.upload.Settlement
 import dev.campusrun.core.upload.dailySelfLimitRefusal
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import java.io.File
 import java.security.SecureRandom
@@ -66,6 +75,8 @@ private fun printUsage() {
           probe                                读取时钟偏斜/跑步规则/围栏点位/最新记录（不提交）
           run --distance <m> --time <s> [--seed <n>] [--runs-today <n>]
                                                一键跑：校验通过才提交，否则拒绝
+                                               （五阶段会话：预取 →按 --time 真实静默 → 结算 →跑后回刷；
+                                                 --time 760 一次约 13 分钟）
           verify                               回查最新记录，有记录退出码 0
         会话经环境变量传入：CAMPUS_TOKEN / CAMPUS_UID / CAMPUS_UNID
         本机身份（线钥 + 设备盐）首次运行生成并持久化于 ~/.campusrun/，每台机器独立
@@ -209,12 +220,21 @@ internal data class RunOutcome(
     val uploaded: Boolean,
     val rrid: String?,
     val record: RunRecord?,
+    /**
+     * The 5-stage lifecycle record of this run (README:27-54): every HTTPleg with its
+     * stage and instant, plus the silence window's exact bounds — the seam the offline
+     * ordering testbrackets the whole session with (diagnosis §1 row 13).
+     */
+    val timeline: SessionTimeline,
 )
 
 /** Carries the failing stage to the CLI exit path and the live test's assertion text. */
 internal class StageFailure(val stage: String, message: String) : RuntimeException("[$stage] $message")
 
 private const val SAVE_RECORD_PATH = "/api/v70260/runnings/save/record"
+
+/** Upstream`profile/client.py:73` — the pre-flight home dashboard load (README:37). */
+private const val HOME_PAGE_PATH = "/api/v77/home/page"
 
 /** Sanity fence for issued checkpoints: mainland-China bounding box (risk control §5.5). */
 private const val CHINA_MIN_LAT = 5.0
@@ -223,10 +243,27 @@ private const val CHINA_MIN_LNG = 70.0
 private const val CHINA_MAX_LNG = 140.0
 
 /**
- * The brief's `run` pipeline: sync -> policy -> synth -> **validate (refuse on any
- * violation)** -> upload -> settle -> verify. Failures before the gate throw
- * [StageFailure] with the stage name; a gate refusal returns without touching the
- * network beyond the policy fetch. `nowEpochMs` includes the measured server skew.
+ * The brief's `run` pipeline over the FIVE-STAGE lifecycle of upstream's real packet
+ * captures (`协议/7.3.92/README.md:27-54`): cold start -> pre-flight -> **physical
+ * silence** (the run's whole duration, ZERO HTTP) -> OBS push + settle + read-back ->
+ * post-run refresh. Failures before the gate throw [StageFailure] with the stage name;
+ * a gate refusal returns without touching the network beyond the read-only legs.
+ *
+ * Timeline (retro-anomaly diagnosis §1 row 13): `startTime` is anchored the moment
+ * pre-flight completes (+ the stage-1 `gmttime` skew) and `stopTime = startTime +
+ * durationSec * 1000`, so the wall-clock span≈ the record span instead of every
+ * request compressing into ~4 s around `stopTime` — upstream `README:44`
+ * 「静默期不发请求、不可瞬间结算」. The stage-4 second `gmttime` VALIDATES the skew
+ * (`SessionTimeline.skewDriftWarning`) and never moves those bounds: re-deriving
+ * `stopTime` from it would break `stop - start == durationSec * 1000`, which
+ * `Settlement.buildRequest` requires.
+ *
+ * @param clock injectable clock/sleeper: production [WallClock] really sleeps the run's
+ *   duration (a 760 s run now takes ~13 min end to end); tests pass a [FakeSessionClock]
+ *   so the silence window costs no wall time.
+ * @param params / @param telemetryBaseUrl / @param deviceHeaders offline seams: a test
+ *   drives the WHOLE sequence against loopback MockWebServer (the freeze keeps every
+ *   live call — login, submission, telemetry — out of this repository's tests).
  */
 internal fun executeRun(
     token: Token,
@@ -235,15 +272,53 @@ internal fun executeRun(
     seed: Long,
     runsToday: Int?,
     log: (String) -> Unit = {},
+    clock: SessionClock = WallClock,
+    params: ProtocolParams = productionParams(),
+    telemetryBaseUrl: String = TelemetryClient.HOST_DATAPOINT,
+    deviceHeaders: Map<String, String> = deviceHeaders(),
 ): RunOutcome {
-    val params = productionParams()
-    val api = ApiClient(params = params, deviceHeaders = deviceHeaders())
-
+    val timeline = SessionTimeline(clock)
+    val api = ApiClient(params = params, deviceHeaders = deviceHeaders)
+    val telemetry = TelemetryClient(
+        baseUrl = telemetryBaseUrl,
+        deviceId = deviceHeaders["DeviceId"].orEmpty(),
+        log = log,
+    )
+    val refresh = RunRefreshClient(api,log)
     val timeSync = TimeSync(api)
+
+    // ── Stage 1 — cold start & time sync (README:31-34) ──────────────────────────
     val skewMs = timeSync.serverOffsetMs() // stage: sync
-    log("sync: server clock skew ${skewMs} ms")
+    timeline.record(SessionStage.COLD_START, "gmttime")
+    log("sync: server clock skew $skewMs ms")
+
+    // Cold-start PV (README:33): fail-silent by construction (TelemetryClient never
+    // throws) — behavioural evidence must never be able to fail a run.
+    telemetry.sendStartupPv(uid = token.uid, unid = token.unid)
+    timeline.record(SessionStage.COLD_START, "startup/pv")
+
+    // `user/info` (README:34) is profile decoration: a failure is logged, never fatal.
+    runCatching { ProfileClient(api).fetch(token) }
+        .onFailure { log("cold start: user/info skipped (${it.message})") }
+    timeline.record(SessionStage.COLD_START, "user/info")
+
+    // ── Stage 2 — pre-flight rules & page exposure (README:36-41) ────────────────
+    // Best-effort page legs (upstream `profile/client.py get_home_page`): the run does
+    // not depend on them, but theaccount must look like a user who opened the app.
+    runCatching { api.post(HOME_PAGE_PATH, buildJsonObject {}) }
+        .onFailure { log("preflight: home/page skipped (${it.message})") }
+    timeline.record(SessionStage.PRE_FLIGHT, "home/page")
+
+    runCatching { SemesterSummaryClient(api).countedMeters(token) }
+        .onSuccess { meters -> meters?.let { log("preflight: semester counted $it m") } }
+        .onFailure { log("preflight: getPersonalSemesterInfo skipped (${it.message})") }
+    timeline.record(SessionStage.PRE_FLIGHT, "getPersonalSemesterInfo")
+
+    telemetry.sendPageExposure(token.unid) // My_page_exposure (README:41)
+    timeline.record(SessionStage.PRE_FLIGHT, "datacollection/pv")
 
     val policy = PolicyClient(api).fetch(token, mode = 1) // stage: policy
+    timeline.record(SessionStage.PRE_FLIGHT, "rules/fence/points")
     log(
         "rule: window ${policy.validFromHour}-${policy.validToHour} h, " +
             "pace ${policy.paceMinSecPerKm}-${policy.paceMaxSecPerKm} s/km, " +
@@ -251,7 +326,7 @@ internal fun executeRun(
             "dailyLimit ${policy.dailyRunLimit}",
     )
     log(
-        "geometry: fence ${policy.fence.size}, required ${policy.requiredPoints.size}, " +
+        "geometry: fence ${policy.fence.size}, required ${policy.requiredPoints.size}, "+
             "optional ${policy.optionalPoints.size}",
     )
 
@@ -260,10 +335,10 @@ internal fun executeRun(
     // absent (run window passed, or the session was rejected) — same refusal, clearer stage.
     if (policy.paceMinSecPerKm == 0 && policy.paceMaxSecPerKm == 0 &&
         policy.validFromHour == 0 && policy.validToHour == 0
-    ) {
+    ){
         throw StageFailure(
             "policy",
-            "no rule body advertised (outside the school run window, or session rejected) — not submitting",
+            "no rule bodyadvertised (outside the school run window, or session rejected) — not submitting",
         )
     }
 
@@ -273,7 +348,7 @@ internal fun executeRun(
         throw StageFailure("gate", message)
     }
 
-    // Five-point answers must look like a campus: guards the no-fence anchor path
+    // Five-point answers must look like a campus:guards the no-fence anchor path
     // against anchor-relative issuance artefacts before anything is synthesized.
     val stray = (policy.requiredPoints + policy.optionalPoints)
         .firstOrNull { it.lat !in CHINA_MIN_LAT..CHINA_MAX_LAT || it.lng !in CHINA_MIN_LNG..CHINA_MAX_LNG }
@@ -284,10 +359,10 @@ internal fun executeRun(
     // No server-side polygon (geoFences = null, the live school): derive synthesis
     // geometry from the issued checkpoints. The REAL policy still drives validation
     // (empty fence -> no 出围栏 rule) and settlement — nothing fence-derived is submitted.
-    val checkpoints = policy.requiredPoints + policy.optionalPoints
+    val checkpoints =policy.requiredPoints + policy.optionalPoints
 
     // Friendly precondition gate (parity with the App's RunViewModel; 11-25 incident): a
-    // five-point answer that came back EMPTY on a no-fence school leaves no geometry to
+    // five-point answer that came back EMPTY on ano-fence school leaves no geometry to
     // synthesize, so refuse HERE — Chinese, actionable, counts logged — instead of the
     // synthesizer's English `require`, and before any upload/settle leg.
     synthGeometryRefusal(policy)?.let { message ->
@@ -299,16 +374,37 @@ internal fun executeRun(
         policy.fence.size >= 3 -> policy.fence
         checkpoints.isNotEmpty() -> deriveFence(checkpoints)
         else -> policy.fence
-    }
+}
     if (geometryFence !== policy.fence) {
         log(
-            "synth: derived ${geometryFence.size}-point fence around ${checkpoints.size} checkpoints " +
+            "synth: derived ${geometryFence.size}-point fence around ${checkpoints.size} checkpoints "+
                 "(school advertises no geoFences)",
         )
     }
     if (checkpoints.isNotEmpty() && checkpoints.size <= 8) {
-        log("checkpoints: " + checkpoints.joinToString { "${it.lat},${it.lng}" })
+        log("checkpoints:" + checkpoints.joinToString { "${it.lat},${it.lng}" })
     }
+
+    // Cross-session 每日 ≤1 (spec §5.5-4 #1): the newest history record must not already
+    // be today's. Read-only, and PRE-FLIGHT — it is HTTP, so it must land before the
+    // silence window opens (the window carries zero requests, README:44).
+    dailySelfLimitRefusal(HistoryClient(api).latest(token), clock.nowMs() + skewMs)?.let { message ->
+        timeline.record(SessionStage.PRE_FLIGHT, "history")
+        log("gate: REFUSED — $message")
+        return RunOutcome(
+            skewMs,
+            policy,
+            // Synthesis has not run yet behind a pre-flight refusal:0 samples, not a
+            // track the pipeline never built.
+            sampleCount = 0,
+            violations = listOf(message),
+            uploaded= false,
+            rrid = null,
+            record = null,
+            timeline = timeline,
+        )
+    }
+    timeline.record(SessionStage.PRE_FLIGHT, "history")
 
     // dayGoal is a *daily* total (upstream's own default run is 2100 m against a
     // dayGoal-2000 school, and its builder never enforces it per run), so a per-run
@@ -320,10 +416,20 @@ internal fun executeRun(
         policy.copy(fence = geometryFence)
     }
 
-    // Route through ALL issued checkpoints when the geometry can host it — upstream's
+    // ── Stage 3 — physical silence (README:43-44) ────────────────────────────────
+    // The record opens here (pre-flight just completed) and closes durationSec later;
+    // NOTHING may leave the device in between — the timeline records every leg, so a
+    // violation would landin `timeline.silenceViolations` (asserted empty offline).
+    val window = timeline.startRunWindow(durationSec, skewMs, policy.sportStartTimeMs)
+        timeline.sportStartNote?.let { note -> log(note) }
+    log("silence:run window ${window.startTimeMs}..${window.stopTimeMs} (${durationSec}s, no HTTP)")
+
+    // Route through ALL issued checkpoints whenthe geometry can host it — upstream's
     // builder uses every checkpoint as a waypoint and its consistency check demands the
     // track touch each one — falling back to required-only when the pinned tour alone
-    // would overrun the target (passing the isFixed=1 points is the hard requirement).
+    // would overrun thetarget (passing the isFixed=1 points is the hard requirement).
+    // Synthesis is LOCAL: it happens inside the window, exactly like the realclient's
+    // offline GPS sampling (README:44 「GPS 点位由本地…离线采样」).
     val track = try {
         TrackSynthesizer.synthesize(synthBase.copy(requiredPoints = checkpoints), distanceM, durationSec, seed)
     } catch (allPoints: IllegalArgumentException) {
@@ -335,7 +441,7 @@ internal fun executeRun(
             // unreachable here — detect it STRUCTURALLY (the fence handed to synthesis
             // has < 3 points) rather than pattern-matching the synthesizer's English
             // require text, so its raw wording can never reach the operator's output.
-            if (geometryFence.size < 3) {
+            if (geometryFence.size< 3) {
                 log(noGeometryDiagnosis(policy, checkpoints))
                 throw StageFailure("synth", NO_GEOMETRY_MESSAGE)
             }
@@ -344,47 +450,74 @@ internal fun executeRun(
     }
     log("synth: seed $seed, ${track.size} samples at 1 Hz")
 
-    val nowMs = System.currentTimeMillis() + skewMs
-    val violations = RunPolicyValidator.validate(track, policy, nowMs) +
+    // The gate reads the SAME clock the timeline anchors on, so the 时段外 check judges
+    // the run's START (what the record will say), not the submission instant — and a
+    // test's fake clock keeps it deterministic.
+    val violations = RunPolicyValidator.validate(track, policy, clock.nowMs() + skewMs) +
         RunPolicyValidator.validateDailyLimit(runsToday ?: 0, policy)
     if (violations.isNotEmpty()) {
         log("gate: REFUSED — ${violations.joinToString("；")}")
-        return RunOutcome(skewMs, policy, track.size, violations, uploaded = false, rrid = null, record = null)
-    }
-    log("gate: passed (fence/checkpoints/pace/distance/window/face/daily)")
-
-    // Cross-session 每日 ≤1 (spec §5.5-4 #1): the newest history record must not already
-    // be today's. Read-only, immediately before the upload — the operator's --runs-today
-    // assertion no longer carries this rule on its own.
-    dailySelfLimitRefusal(HistoryClient(api).latest(token), nowMs)?.let { message ->
-        log("gate: REFUSED — $message")
+        // Abort inside the window: no request happened, nothing was submitted, and the
+        // remaining wait is skipped — a refusal must not cost the operator the whole
+        // silence period.
         return RunOutcome(
             skewMs,
             policy,
             track.size,
-            listOf(message),
+            violations,
             uploaded = false,
             rrid = null,
             record = null,
+            timeline = timeline,
         )
     }
+    log("gate: passed (fence/checkpoints/pace/distance/window/face/daily)")
 
-            val handle = RunUploader(api, NetSecKit, Signer, timeSync).uploadTrack(token, track, policy) // stage: upload
+    timeline.awaitRunStop() // the wall-clock silence: real sleep in production
+
+    // ── Stage 4 — OBS push & settlement (README:46-51) ───────────────────────────
+    // Second calibration (README:47): validates the drift between the two `gmttime`
+    // samples and logs it — the arithmetic above is untouched by design (see KDoc).
+    val skew2 = timeSync.serverOffsetMs()
+    timeline.record(SessionStage.POST_RUN, "gmttime#2")
+    SessionTimeline.skewDriftWarning(skewMs, skew2)?.let { warning ->log(warning) }
+
+    val handle = RunUploader(api, NetSecKit, Signer, timeSync)
+        .uploadTrack(token, track, policy, window) // stage: upload
+    timeline.record(SessionStage.POST_RUN,"obs/credential+PUT")
     log("upload: OBS push accepted, uuid ${handle.uuid}")
 
     val body = Json.parseToJsonElement(
         String(Settlement.buildRequest(policy, track, handle, params), Charsets.UTF_8),
     )
     val response = api.post(SAVE_RECORD_PATH, body) // stage: settle
+    timeline.record(SessionStage.POST_RUN, "save/record")
     val rrid = settleRrid(response)
     log("settle: save/record accepted, rrid=$rrid")
 
-    Thread.sleep(1_500) // upstream waits before the read-back (0.5 s); give the store room
+    clock.sleep(1_500) // upstream waits before the read-back (0.5 s); give the store room
     val record = HistoryClient(api).latest(token) // stage: verify
+    timeline.record(SessionStage.POST_RUN, "read-back")
     log(
         "verify: " + (record?.let { "id=${it.id}, ${it.distanceM} m, valid=${it.valid}" } ?: "no record returned"),
     )
-    return RunOutcome(skewMs, policy, track.size, emptyList(), uploaded = true, rrid = rrid, record = record)
+
+    // ── Stage 5 — post-run refresh (README:53-54) ────────────────────────────────
+    refresh.refresh(token) // home dashboard+ rundetail config + credit popup
+    timeline.record(SessionStage.POST_RUN_REFRESH, "home/page+rundetail+popup")
+    telemetry.sendPageExposure(token.unid) // upstream client.py:223 closes with an exposure
+    timeline.record(SessionStage.POST_RUN_REFRESH, "datacollection/pv")
+
+    return RunOutcome(
+        skewMs,
+        policy,
+        track.size,
+        emptyList(),
+        uploaded = true,
+        rrid = rrid,
+        record = record,
+        timeline = timeline,
+    )
 }
 
 /** Upstream `submit_record` success check: `error == 10000`, `data.rrid | data.id`. */

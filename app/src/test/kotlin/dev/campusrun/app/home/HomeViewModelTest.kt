@@ -8,6 +8,8 @@ import dev.campusrun.core.campus.CampusSelectionStore
 import dev.campusrun.core.policy.LatLng
 import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.profile.UserProfile
+import dev.campusrun.core.session.FakeSessionClock
+import dev.campusrun.core.session.RunWindow
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.session.TokenStore
 import dev.campusrun.core.track.TrackPoint
@@ -512,6 +514,7 @@ class HomeViewModelTest {
             TOKEN,
             DIRECT,
             settleWaitMs = 0,
+            clock = FakeSessionClock(),
             campusSelection = selection,
         )
         run.startRun(distanceM = 2030, durationSec = 760)
@@ -734,7 +737,12 @@ class HomeViewModelTest {
         override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> =
             emptyList()
 
-        override fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle = UploadHandle(
+        override fun upload(
+            token: Token,
+            track: List<TrackPoint>,
+            policy: RunPolicy,
+            window: RunWindow,
+        ): UploadHandle = UploadHandle(
             uid = "12345678",
             unid = "90001",
             uuid = "00000000-0000-0000-0000-000000000000",

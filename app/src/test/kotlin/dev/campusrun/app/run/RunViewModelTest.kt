@@ -6,6 +6,9 @@ import dev.campusrun.core.campus.InMemoryCampusSelectionStore
 import dev.campusrun.core.policy.LatLng
 import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.policy.RunPolicyValidator
+import dev.campusrun.core.session.FakeSessionClock
+import dev.campusrun.core.session.RunWindow
+import dev.campusrun.core.session.SessionStage
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.track.TrackPoint
 import dev.campusrun.core.upload.RunRecord
@@ -34,6 +37,14 @@ import kotlin.math.cos
  */
 class RunViewModelTest {
 
+    /**
+     * Everypipeline here runs the 5-stage lifecycle's silence window (README:43-44),
+     * whichreally sleeps `durationSec` on the production clock. Tests inject this fake
+     * instead— the window costs zero wall time and the timeline's bracketing stays
+     * assertable (documented change: the old instant-timeline tests pinned no wait).
+     */
+    private val clock = FakeSessionClock()
+
     @Test
     fun `run success - Success state shows the distance`() {
         val fake = FakeRunStages(
@@ -42,7 +53,7 @@ class RunViewModelTest {
             // Dated in the past: the pre-upload cross-session daily gate must let it through.
             record = RunRecord(id = "9001", distanceM = 2030, valid = true, startTimeMs = PAST_MS),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -71,7 +82,7 @@ class RunViewModelTest {
             track = track(distanceM = 2030, durationSec = 760),
             record = RunRecord(id = "9007", distanceM = 2030, valid = false, startTimeMs = PAST_MS),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -93,7 +104,7 @@ class RunViewModelTest {
             track = track(distanceM = 2030, durationSec = 760),
             record = RunRecord(id = "9002", distanceM = 2030, valid = true, startTimeMs = todayNoonMs()),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -114,7 +125,7 @@ class RunViewModelTest {
             track = track(distanceM = 2030, durationSec = 760),
             record = RunRecord(id = "9003", distanceM = 2030, valid = true),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -134,7 +145,7 @@ class RunViewModelTest {
             track = track(distanceM = 2030, durationSec = 760),
             record = RunRecord(id = "9004", distanceM = 2030, valid = true, startTimeMs = PAST_MS),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -149,7 +160,7 @@ class RunViewModelTest {
             // 100 m track: below the 2000 m completeness floor → 距离不足 (first violation).
             track = track(distanceM = 100, durationSec = 30),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 100, durationSec = 30)
 
@@ -176,7 +187,7 @@ class RunViewModelTest {
             // run must then be caught by the in-session guard alone.
             record = RunRecord(id = "9001", distanceM = 2030, valid = true, startTimeMs = PAST_MS),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
         vm.startRun(distanceM = 2030, durationSec = 760)
         assertTrue(vm.state is RunState.Success, "first run must succeed, got ${vm.state}")
 
@@ -207,7 +218,7 @@ class RunViewModelTest {
                 release.await(5, TimeUnit.SECONDS)
             },
         )
-        val vm = RunViewModel(fake, TOKEN, BACKGROUND, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, BACKGROUND, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
         assertTrue(entered.await(5, TimeUnit.SECONDS), "pipeline must reach the history read")
@@ -237,7 +248,7 @@ class RunViewModelTest {
             track = track(distanceM = 2030, durationSec = 760),
             record = RunRecord(id = "9006", distanceM = 2030, valid = true, startTimeMs = PAST_MS),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -258,7 +269,7 @@ class RunViewModelTest {
             policy = policy(),
             track = track(distanceM = 2030, durationSec = 760),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, campusSelection = store)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock, campusSelection = store)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -280,7 +291,8 @@ class RunViewModelTest {
             fake,
             TOKEN,
             DIRECT,
-            settleWaitMs = 0,
+                        settleWaitMs = 0,
+            clock = clock,
             campusSelection = InMemoryCampusSelectionStore(),
         )
 
@@ -301,7 +313,7 @@ class RunViewModelTest {
             policy = policy(optionalPoints = emptyList()).copy(validFromHour = 10, validToHour = 22),
             track = track(distanceM = 2030, durationSec = 760),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, log = { logs += it })
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock, log = { logs += it })
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -338,7 +350,7 @@ class RunViewModelTest {
             track = track(distanceM = 2030, durationSec = 760),
             record = RunRecord(id = "9008", distanceM = 2030, valid = true, startTimeMs = PAST_MS),
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, log = { logs += it })
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock, log = { logs += it })
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 
@@ -349,6 +361,58 @@ class RunViewModelTest {
         assertTrue(
             logs.any { it.contains("derived") },
             "the derived-fence diagnosis must be logged, got: $logs",
+        )
+    }
+
+    @Test
+    fun `lifecycle - the silence window brackets every HTTP leg of the run`() {
+        val clock = FakeSessionClock()
+        val fake = FakeRunStages(
+            policy = policy(),
+            track = track(distanceM = 2030, durationSec = 760),
+            record = RunRecord(id = "9010", distanceM = 2030, valid = true, startTimeMs = PAST_MS),
+            clock = clock,
+        )
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock= clock)
+
+        vm.startRun(distanceM = 2030, durationSec = 760)
+
+        assertTrue(vm.state is RunState.Success, "expected Success, got ${vm.state}")
+        val timeline = vm.lastTimeline ?: error("the pipeline must publish its timeline")
+        val window = timeline.window ?: error("the pipeline must open a silence window")
+        val start = requireNotNull(timeline.windowStartLocalMs)
+        val stop = requireNotNull(timeline.windowStopLocalMs)
+
+        // Exact record span (Settlement's identity) and the wait the clock was asked for
+        // — the fake slept it, so the760 s silence cost the suite no wall time.
+        assertEquals(760_000L, window.stopTimeMs - window.startTimeMs)
+        assertTrue(clock.sleeps.contains(760_000L), "silence wait missing: ${clock.sleeps}")
+        assertTrue(timeline.silenceViolations.isEmpty(), "${timeline.silenceViolations}")
+
+// Stage order (README:27-54): every pre-flight leg strictly before the window,
+        // synthesis local INSIDE it, every post-run leg at/after stop.
+        assertEquals(
+            listOf(
+                "syncSkew", "coldStart", "preFlight", "fetchPolicy", "history",
+                "synthesize", "syncSkew", "upload", "settle", "history", "refresh",
+            ),
+            fake.calls.map { it.first },
+            "the run must walk the five stages in lifecycle order",
+        )
+        val times = fake.calls.map { it.second }
+        assertTrue(times.subList(0, 5).all { it < start }, "pre-flight legs must precede the window: $times")
+        assertTrue(times[5] in start..stop, "synthesis is local work inside the window: $times")
+        assertTrue(times.subList(6, times.size).all { it >= stop }, "post-run legs must follow stop: $times")
+        assertEquals(
+            listOf(
+                SessionStage.COLD_START,
+                SessionStage.PRE_FLIGHT,
+                SessionStage.SILENCE,
+                SessionStage.POST_RUN,
+                SessionStage.POST_RUN_REFRESH,
+            ),
+            timeline.stageSequence().distinct(),
+            "the timeline records the five stages in order",
         )
     }
 
@@ -405,6 +469,8 @@ class RunViewModelTest {
         private val record: RunRecord? = null,
         /** Test gate run at the top of every [latestHistory] leg (in-flight window). */
         private val beforeLatestHistory: (() -> Unit)? = null,
+        /** Clock the leg stamps come from — the same one the ViewModel's timeline uses. */
+        private val clock: FakeSessionClock = FakeSessionClock(),
     ) : RunStages {
         var uploadCalls = 0
             private set
@@ -417,22 +483,52 @@ class RunViewModelTest {
         var synthesizeCalls = 0
             private set
 
-        override fun syncSkewMs(): Long = 0L
+        /** Every leg this fake served, in call order, stamped with the injected clock. */
+        val calls = mutableListOf<Pair<String, Long>>()
+
+        private fun leg(name: String) {
+            calls += name to clock.nowMs()
+}
+
+        override fun syncSkewMs(): Long {
+            leg("syncSkew")
+            return 0L
+        }
+
+        override fun coldStart(token: Token) {
+            leg("coldStart")
+        }
+
+        override fun preFlight(token: Token) {
+            leg("preFlight")
+        }
+
+        override fun postRunRefresh(token: Token) {
+            leg("refresh")
+        }
 
         /** Every `selectUnid` the policy leg was asked to read — pins the campus in effect. */
         val selectUnids = mutableListOf<String>()
 
         override fun fetchPolicy(token: Token, selectUnid: String): RunPolicy {
+            leg("fetchPolicy")
             selectUnids += selectUnid
             return policy
         }
 
         override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> {
+            leg("synthesize")
             synthesizeCalls += 1
             return track
         }
 
-        override fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle {
+        override fun upload(
+            token: Token,
+            track:List<TrackPoint>,
+            policy: RunPolicy,
+            window: RunWindow,
+        ): UploadHandle {
+            leg("upload")
             uploadCalls += 1
             return UploadHandle(
                 uid = "12345678",
@@ -444,11 +540,13 @@ class RunViewModelTest {
         }
 
         override fun settle(policy: RunPolicy, track: List<TrackPoint>, handle: UploadHandle): String {
+            leg("settle")
             settleCalls += 1
             return "9001"
         }
 
         override fun latestHistory(token: Token): RunRecord? {
+            leg("history")
             beforeLatestHistory?.invoke()
             return record
         }

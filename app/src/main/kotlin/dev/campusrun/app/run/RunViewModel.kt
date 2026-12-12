@@ -15,13 +15,22 @@ import dev.campusrun.core.policy.LatLng
 import dev.campusrun.core.policy.PolicyClient
 import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.policy.RunPolicyValidator
+import dev.campusrun.core.profile.ProfileClient
+import dev.campusrun.core.session.RunWindow
+import dev.campusrun.core.session.SessionClock
+import dev.campusrun.core.session.SessionStage
+import dev.campusrun.core.session.SessionTimeline
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
+import dev.campusrun.core.session.WallClock
 import dev.campusrun.core.track.TrackPoint
 import dev.campusrun.core.track.TrackSynthesizer
+import dev.campusrun.core.telemetry.RunRefreshClient
+import dev.campusrun.core.telemetry.TelemetryClient
 import dev.campusrun.core.upload.HistoryClient
 import dev.campusrun.core.upload.RunRecord
 import dev.campusrun.core.upload.RunUploader
+import dev.campusrun.core.upload.SemesterSummaryClient
 import dev.campusrun.core.upload.Settlement
 import dev.campusrun.core.upload.UploadHandle
 import dev.campusrun.core.upload.dailySelfLimitRefusal
@@ -29,6 +38,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import java.time.Instant
 import java.time.format.DateTimeFormatter
@@ -81,14 +91,33 @@ interface RunStages {
      */
     fun fetchPolicy(token: Token, selectUnid: String = token.unid): RunPolicy
 
-    fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint>
+        fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint>
 
-    fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle
+    /**
+     * OBS push for one run. [window] is the 5-stage silence window the record's
+     * `[startTime, stopTime]` aretaken from (README:43-47; diagnosis §1 row 13 — the
+     * old `startTime = submit - duration` backfill is gone), so thepush must not
+     * re-anchor the clock itself (see `RunUploader.uploadTrack`).
+     */
+    fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy, window: RunWindow): UploadHandle
 
     /** Settlement body → `save/record`; returns the server `rrid`/`id` when present. */
     fun settle(policy: RunPolicy, track: List<TrackPoint>, handle: UploadHandle): String?
 
-    fun latestHistory(token: Token): RunRecord?
+        fun latestHistory(token: Token): RunRecord?
+
+    // ── 5-stage lifecycle legs (README:27-54). Default no-ops so a fake that only
+    // fakes the protocollegs stays valid; production (CoreRunStages) overrides all
+    // three, and the ViewModel brackets every call on the SessionTimeline.
+
+    /** Stage 1 (README:31-34): cold-start PV + `user/info`. Fail-silent in core. */
+    fun coldStart(token: Token) {}
+
+    /** Stage 2 (README:36-41): home dashboard + semester info + page exposure. */
+    fun preFlight(token: Token){}
+
+    /** Stage 5 (README:53-54): post-run dashboard/rundetail/credit-popup + exposure. */
+    fun postRunRefresh(token: Token) {}
 }
 
 /**
@@ -105,9 +134,20 @@ interface RunStages {
  *   so today's run *count* (which an advertised limit needs) is not derivable here —
  *   the CLI's fail-closed `dailyLimitAdmission` parity (review round 1).
  * - **daily self-limit (spec §5.5-4)**: one submission per process/session, PLUS the
- *   cross-session leg — before any upload the newest history record must not already be
+ *   cross-session leg — before any upload the newest history record must not alreadybe
  *   today's ([dailySelfLimitRefusal]); a process restart can no longer re-enable a second
  *   run of the same day. `null` history (no records) is the first-run case and proceeds.
+ *
+ * ### Process-lifetime limitation of the silence window (documented; service NOT built)
+ *
+ * Stage 3 waits **wall-clock** `durationSec` (760 s ≈ 13 min) on the single-thread
+ * worker, so one run occupies the executor for its whole session. Android may still kill
+ * a backgrounded process mid-window — there is no foreground service holdingit yet (a
+ * deliberate follow-up, out of scope for this batch). The failure mode is safe **by
+ * construction**: everyrecord-making HTTP leg (upload → save/record → read-back) runs
+ * only after [SessionTimeline.awaitRunStop] returned, so a process death *inside* the
+ * window submits nothing — no partial submission — and a logout that lands during the
+ * wait is caught by [abortIfLoggedOut], which sits between the window and the upload.
  */
 class RunViewModel(
     private val stages: RunStages,
@@ -119,6 +159,14 @@ class RunViewModel(
     /** Upstream waits before the history read-back; tests pass 0 for determinism. */
     private val settleWaitMs: Long = 1_500,
     /**
+     * Injectable clock/sleeper for the 5-stage lifecycle: production [WallClock] really
+     * sleeps the run's duration (stage 3, README:43-44 — a 760 s run occupies the
+     * worker thread for ~13 min), while tests pass a [FakeSessionClock] so the silence
+     * window costs no wall time. The App-side process-lifetime limitation ofthat wait
+     * is documented on the class KDoc (a foreground-service follow-up, not built here).
+     */
+    private val clock: SessionClock = WallClock,
+    /**
      * The persisted campus choice — the SAME store Home writes (MainActivity passes one
      * shared instance), so the campus Home displays and the campus this run executes
      * against are always the one value (display/execution agreement). Not a credential;
@@ -127,7 +175,16 @@ class RunViewModel(
     private val campusSelection: CampusSelectionStore = InMemoryCampusSelectionStore(),
 ) {
 
-    var state: RunState by mutableStateOf(RunState.Idle)
+        var state: RunState by mutableStateOf(RunState.Idle)
+        private set
+
+    /**
+     * The 5-stage lifecycle record of the most recentrun ([SessionTimeline]): every
+     * HTTP leg with its stage and instant plus the silence window's bounds. The offline
+     * ordering test brackets the whole session with it (retro-anomaly diagnosis §1
+     * row 13), and it is the seam a future 导出诊断 couldpublish.
+     */
+    var lastTimeline: SessionTimeline? = null
         private set
 
     /**
@@ -152,17 +209,31 @@ class RunViewModel(
     }
 
     /** The brief's `run` pipeline; see the class KDoc for the gate ordering. */
-    private fun pipeline(distanceM: Int, durationSec: Int) {
+    private fun pipeline(distanceM: Int,durationSec: Int) {
         // Fix (invalidate in-flight work on logout): captured at task start; every
         // token-taking leg below re-compares it, so a pipeline that outlived its logout
-        // can neither re-install the dead token into the shared ApiClient nor submit.
+        // can neither re-install the dead token intothe shared ApiClient nor submit.
         val startEpoch = SessionEpoch.current
         set(RunState.Running)
         try {
             if (abortIfLoggedOut(startEpoch, "未获取规则")) return
             val seed = Random.nextLong()
+            val timeline = SessionTimeline(clock)
+            lastTimeline = timeline
+
+            // ── Stage 1 — cold start& time sync (README:31-34) ──
             val skewMs = stages.syncSkewMs()
+            timeline.record(SessionStage.COLD_START, "gmttime")
             log("sync: server clock skew $skewMs ms")
+
+            if (abortIfLoggedOut(startEpoch, "冷启动")) return
+            stages.coldStart(token) // startup/pv + user/info, fail-silent in core
+            timeline.record(SessionStage.COLD_START, "startup/pv+user/info")
+
+            // ── Stage 2 — pre-flight rules& page exposure (README:36-41) ──
+            if (abortIfLoggedOut(startEpoch, "预取")) return
+            stages.preFlight(token) // home/page + getPersonalSemesterInfo + exposure
+            timeline.record(SessionStage.PRE_FLIGHT, "home/page+semester+exposure")
 
             // Display/execution agreement: the run reads the SAME persisted campus Home
             // displays (Home syncs the store to the effective campus on every refresh),
@@ -172,22 +243,23 @@ class RunViewModel(
             // settlement keeps the login unid (no Settlement change).
             val selectUnid = campusSelection.load()?.takeIf { it.isNotBlank() } ?: token.unid
             val policy = stages.fetchPolicy(token, selectUnid)
+            timeline.record(SessionStage.PRE_FLIGHT, "rules/fence/points")
             log(
                 "rule: campus unid $selectUnid, window ${policy.validFromHour}-${policy.validToHour} h, " +
-                    "pace ${policy.paceMinSecPerKm}-${policy.paceMaxSecPerKm} s/km, " +
+                    "pace ${policy.paceMinSecPerKm}-${policy.paceMaxSecPerKm} s/km," +
                     "minDistance ${policy.minDistancePerRunM} m, dayGoal ${policy.maxDistancePerRunM} m, " +
                     "dailyLimit ${policy.dailyRunLimit}",
             )
 
-            // No advertised rule body → outside the window or session rejected (CLI gate).
-            if (policy.paceMinSecPerKm == 0 && policy.paceMaxSecPerKm == 0 &&
+            // No advertised rule body→ outside the window or session rejected (CLI gate).
+            if (policy.paceMinSecPerKm == 0 && policy.paceMaxSecPerKm == 0&&
                 policy.validFromHour == 0 && policy.validToHour == 0
             ) {
                 fail("未取得学校规则（不在本校跑步时段，或会话已失效），已拒绝提交")
                 return
             }
 
-            // 每日次数上限 fail-closed admission: latest() hands back only the newest row,
+            //每日次数上限 fail-closed admission: latest() hands back only the newest row,
             // so today's run COUNT (what an advertised limit needs) is not derivable here.
             if (policy.dailyRunLimit > 0) {
                 fail(
@@ -212,7 +284,7 @@ class RunViewModel(
             // an EMPTY five-point answer leaves nothing to synthesize. Refuse HERE — in
             // Chinese, with what was seen logged for 导出诊断 — before the synthesizer's
             // English `require` (or any OBS/upload work) can surface. Parity: CLI `Main.kt`.
-            if (policy.fence.size < 3 && checkpoints.isEmpty()) {
+            if (policy.fence.size < 3&& checkpoints.isEmpty()) {
                 refuseNoGeometry(policy, checkpoints)
                 return
             }
@@ -237,8 +309,30 @@ class RunViewModel(
                 policy.copy(fence = geometryFence)
             }
 
+            // Cross-session 每日≤1 (spec §5.5-4 #1): the newest history record must not
+            // already be today's. Read-only, and PRE-FLIGHT — it is HTTP, so it must land
+// before the silence window opens (stage 3 carries zero requests, README:44).
+            if (abortIfLoggedOut(startEpoch, "未核对历史")) return
+            dailySelfLimitRefusal(stages.latestHistory(token), clock.nowMs() + skewMs)
+                ?.let { message ->
+                    timeline.record(SessionStage.PRE_FLIGHT,"history")
+                    fail(message)
+                    return
+                }
+            timeline.record(SessionStage.PRE_FLIGHT,"history")
+
+            // ── Stage 3 — physical silence (README:43-44) ──
+            // The record opens here (pre-flight just completed) and closes durationSec
+            // later; nothing may leave the device in between — `timeline.silenceViolations`
+            // is asserted empty by the offline orderingtest.
+            val window = timeline.startRunWindow(durationSec, skewMs, policy.sportStartTimeMs)
+            timeline.sportStartNote?.let { note -> log(note) }
+            log("silence: run window ${window.startTimeMs}..${window.stopTimeMs} (${durationSec}s, no HTTP)")
+
             // Route through ALL issued checkpoints when the geometry can host it, falling
             // back to required-only (CLI parity; `check_track` demands every point touched).
+            // Synthesis is LOCAL and runsINSIDE the window, exactly like the real client's
+            // offline GPS sampling (README:44).
             val track = try {
                 stages.synthesize(synthBase.copy(requiredPoints = checkpoints), distanceM, durationSec, seed)
             } catch (allPoints: IllegalArgumentException) {
@@ -246,7 +340,7 @@ class RunViewModel(
                 try {
                     stages.synthesize(synthBase, distanceM, durationSec, seed)
                 } catch (requiredOnly: IllegalArgumentException) {
-                    // Belt and suspenders: the gate above makes the empty-geometry case
+                    // Belt and suspenders: the gate above makes theempty-geometry case
                     // unreachable here, so this branch stays a backstop. Detect it
                     // STRUCTURALLY (fence handed to synthesis < 3 points) instead of
                     // pattern-matching the synthesizer's English require text — a wording
@@ -262,43 +356,54 @@ class RunViewModel(
             log("synth: seed $seed, ${track.size} samples at 1 Hz")
 
             // ── THE GATE (brief: validator 违规 → 拒绝提交, upload never called) ──
-            val violations = RunPolicyValidator.validate(track, policy, System.currentTimeMillis() + skewMs)
+            // Reads the SAME clock the timeline anchors on: the 时段外 check judges the
+            // run's START (what the record will say), and a fake clock keeps it stable.
+            val violations = RunPolicyValidator.validate(track, policy, clock.nowMs() + skewMs)
             if (violations.isNotEmpty()) {
-                // No upload, no settle, nothing beyond the read-only policy fetch leaves the device.
+                // No upload, no settle, nothing beyond the read-only pre-flight legs leaves
+                // the device — and the remaining wait is skipped (a refusal must not cost
+                // the operator the whole silence period).
                 fail("拒绝提交（未通过本校规则校验）：" + violations.joinToString("；"))
                 return
             }
             log("gate: passed (fence/checkpoints/pace/distance/window/face)")
 
-            // ── Cross-session 每日 ≤1 (spec §5.5-4 #1): the newest history record must not
-            // already be today's. Read-only, before any upload — a process restart can no
-            // longer re-enable a second run of the same day.
-            if (abortIfLoggedOut(startEpoch, "未核对历史")) return
-            dailySelfLimitRefusal(stages.latestHistory(token), System.currentTimeMillis() + skewMs)
-                ?.let { message ->
-                    fail(message)
-                    return
-                }
+            timeline.awaitRunStop() // the wall-clock silence (a fake clock in tests)
+
+            // ── Stage 4 — OBS push & settlement (README:46-51) ──
+            // Second calibration (README:47): VALIDATES the skew drift and logs it — the
+            // window's stopTime - startTime == durationSec*1000 arithmetic is untouched.
+            val skew2 = stages.syncSkewMs()
+            timeline.record(SessionStage.POST_RUN, "gmttime#2")
+            SessionTimeline.skewDriftWarning(skewMs, skew2)?.let { warning -> log(warning) }
 
             if (abortIfLoggedOut(startEpoch, "未上传")) return
             submissionAttempted = true
-            val handle = stages.upload(token, track, policy)
+            val handle = stages.upload(token, track, policy, window)
+            timeline.record(SessionStage.POST_RUN, "obs/credential+PUT")
             log("upload: OBS push accepted, uuid ${handle.uuid}")
 
-            // The record is created here: a logout that landed while the upload was on
+            // The record is created here: a logout that landedwhile the upload was on
             // the wire must still stop the save/record leg (the submission stays inert).
             if (abortIfLoggedOut(startEpoch, "未保存记录")) return
             val rrid = stages.settle(policy, track, handle)
+            timeline.record(SessionStage.POST_RUN, "save/record")
             log("settle: save/record accepted, rrid=$rrid")
 
             if (settleWaitMs > 0) Thread.sleep(settleWaitMs) // upstream gives the store room
             if (abortIfLoggedOut(startEpoch, "未回查")) return
             val record = stages.latestHistory(token)
+            timeline.record(SessionStage.POST_RUN, "read-back")
             log(
-                "verify: " + (record?.let { "id=${it.id}, ${it.distanceM} m, valid=${it.valid}" } ?: "no record returned"),
+                "verify: "+ (record?.let { "id=${it.id}, ${it.distanceM} m, valid=${it.valid}" } ?: "no record returned"),
             )
 
-            // Verdict-free read-back: our `valid` flag diverges from the official scoring
+            // ── Stage 5 — post-run refresh (README:53-54) ──
+            if (abortIfLoggedOut(startEpoch, "跑后刷新")) return
+            stages.postRunRefresh(token) // home dashboard + rundetail + credit popup + exposure
+            timeline.record(SessionStage.POST_RUN_REFRESH, "home/page+rundetail+popup")
+
+            // Verdict-free read-back: our `valid` flag diverges fromthe official scoring
             // in both directions, so it must never choose an error-vs-success message.
             // The submission itself already succeeded at settle (rrid above) either way —
             // only objective record facts are reported below.
@@ -440,9 +545,21 @@ class RunViewModel(
 class CoreRunStages(
     private val api: ApiClient,
     private val params: ProtocolParams,
+    /**
+     * The [dev.campusrun.core.identity.DeviceIdentity] stable id behind every other
+     * request's `DeviceId` header — the cold-start PV must claim the SAME device
+     * (telemetry KDoc: identity consistency across the session).
+     */
+    private val deviceId: String,
 ) : RunStages {
 
     private val timeSync = TimeSync(api)
+
+    /** Datapoint-host PVs (startup/pv, datacollection/pv); production host, fail-silent. */
+    private val telemetry = TelemetryClient(deviceId = deviceId)
+
+    /** Stage 5 refresh legs over the gateway envelope; fail-silent in core. */
+    private val refresh = RunRefreshClient(api)
 
     override fun syncSkewMs(): Long = timeSync.serverOffsetMs()
 
@@ -459,8 +576,45 @@ class CoreRunStages(
     override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> =
         TrackSynthesizer.synthesize(policy, distanceM, durationSec, seed)
 
-    override fun upload(token: Token, track: List<TrackPoint>, policy: RunPolicy): UploadHandle =
-        RunUploader(api, NetSecKit, Signer, timeSync).uploadTrack(token, track, policy)
+    override fun upload(
+        token: Token,
+        track: List<TrackPoint>,
+        policy: RunPolicy,
+        window: RunWindow,
+    ): UploadHandle =
+        RunUploader(api, NetSecKit, Signer, timeSync).uploadTrack(token, track, policy, window)
+
+    /**
+     * Stage 1 (README:31-34): cold-start PV + `user/info`. Both legs are best effort —
+     * `TelemetryClient` never throws and the profile read is decoration — so a
+     * telemetry/profile hiccupcan never fail a run.
+     */
+    override fun coldStart(token: Token) {
+        api.setCredentials(token.uid, token.value)
+        telemetry.sendStartupPv(uid = token.uid, unid = token.unid)
+        runCatching { ProfileClient(api).fetch(token) }
+    }
+
+    /**
+     * Stage 2 (README:36-41): home dashboard + `getPersonalSemesterInfo` + the
+     * `My_page_exposure` page PV — the pre-flight behaviour an official session shows
+     * before the rules are read.
+     */
+    override fun preFlight(token: Token) {
+        api.setCredentials(token.uid, token.value)
+        refresh.homePage()
+        runCatching { SemesterSummaryClient(api).countedMeters(token) }
+        telemetry.sendPageExposure(token.unid)
+    }
+
+    /**
+     * Stage5 (README:53-54): dashboard re-fetch + rundetail config + credit popup, then
+     * the closing page exposure (upstream `running/client.py:220-223`). Fail-silent.
+     */
+    override fun postRunRefresh(token: Token) {
+        refresh.refresh(token)
+        telemetry.sendPageExposure(token.unid)
+    }
 
     override fun settle(policy: RunPolicy, track: List<TrackPoint>, handle: UploadHandle): String? {
         val body = Json.parseToJsonElement(

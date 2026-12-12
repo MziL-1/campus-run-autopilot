@@ -244,7 +244,13 @@ class MainActivity : ComponentActivity() {
                         }
                         val runVm = remember(token) {
                             RunViewModel(
-                                stages = CoreRunStages(api, paramsStore.current()),
+                                stages = CoreRunStages(
+                                    api = api,
+                                    params = paramsStore.current(),
+                                    // The cold-start PV claims the SAME stable device id
+                                    // every other request's `DeviceId` header carries.
+                                    deviceId = identity.stableId,
+                                ),
                                 token = token,
                                 log = { line ->
                                     diagLog.w("run", line)

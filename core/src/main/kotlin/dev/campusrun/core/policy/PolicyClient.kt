@@ -77,11 +77,12 @@ class PolicyClient(val api: ApiClient) {
             val anchor = parseCheckpointAnchor(fence) ?: LatLng(NO_FENCE_ANCHOR_DEG, NO_FENCE_ANCHOR_DEG)
             val checkpoints = fetchCheckpoints(token, base.minDistancePerRunM, anchor, campusUnid, runUuid)
             if (checkpoints.required.isNotEmpty() || checkpoints.optional.isNotEmpty()) {
-                return base.copy(
+                                return base.copy(
                     requiredPoints = checkpoints.required,
                     optionalPoints = checkpoints.optional,
                     issuedPoints = checkpoints.points,
                     runUuid = runUuid,
+                    sportStartTimeMs = checkpoints.sportStartTimeMs,
                 )
             }
         }
@@ -388,6 +389,8 @@ private data class Checkpoints(
     val required: List<LatLng>,
     val optional: List<LatLng>,
     val points: List<IssuedPoint>,
+    /** `data.sportStartTime` of the same response (epoch ms), when the school sends it. */
+    val sportStartTimeMs: Long? = null,
 )
 
 private val NO_CHECKPOINTS = Checkpoints(emptyList(), emptyList(), emptyList())
@@ -425,7 +428,7 @@ private fun parseCheckpoints(payload: JsonElement): Checkpoints {
             // the envelope keeps the server's pointName/position/id/flag/state/glat/glon.
             raw += IssuedPoint(lat, lng, point)
         }
-        return Checkpoints(required, optional, raw)
+        return Checkpoints(required, optional, raw, sportStartTimeMs = sportStartMs(model["sportStartTime"]))
     } catch (_: IllegalArgumentException) {
         return NO_CHECKPOINTS // upstream catches (TypeError, ValueError, KeyError) -> []
     }
@@ -459,6 +462,18 @@ private fun parseCheckpointAnchor(geoFence: JsonElement): LatLng? {
         return LatLng(wgsLat, wgsLng)
     }
     return null
+}
+
+/**
+ * `data.sportStartTime` of a five-point response as epoch ms (upstream
+ * `policy/client.py:180` reads it witha plain `.get`): absent, null, non-numeric or
+ * non-scalar yields`null` — the field is optional and a wrong shape must never cost
+ * the checkpoints that parsedfine.
+ */
+private fun sportStartMs(element: JsonElement?): Long? {
+    if (element == null || element is JsonNull) return null
+    val primitive = element as? JsonPrimitive ?: return null
+    return primitive.content.toLongOrNull() ?: primitive.content.toDoubleOrNull()?.toLong()
 }
 
 /** Upstream `hashlib.md5(...).hexdigest()` for the five-point `sign` field. */
