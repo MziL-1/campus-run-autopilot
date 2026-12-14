@@ -134,7 +134,7 @@ interface RunStages {
  *   so today's run *count* (which an advertised limit needs) is not derivable here —
  *   the CLI's fail-closed `dailyLimitAdmission` parity (review round 1).
  * - **daily self-limit (spec §5.5-4)**: one submission per process/session, PLUS the
- *   cross-session leg — before any upload the newest history record must not alreadybe
+ *   cross-session leg — before any upload the newest history record must not already be
  *   today's ([dailySelfLimitRefusal]); a process restart can no longer re-enable a second
  *   run of the same day. `null` history (no records) is the first-run case and proceeds.
  *
@@ -142,9 +142,9 @@ interface RunStages {
  *
  * Stage 3 waits **wall-clock** `durationSec` (760 s ≈ 13 min) on the single-thread
  * worker, so one run occupies the executor for its whole session. Android may still kill
- * a backgrounded process mid-window — there is no foreground service holdingit yet (a
+ * a backgrounded process mid-window — there is no foreground service holding it yet (a
  * deliberate follow-up, out of scope for this batch). The failure mode is safe **by
- * construction**: everyrecord-making HTTP leg (upload → save/record → read-back) runs
+ * construction**: every record-making HTTP leg (upload → save/record → read-back) runs
  * only after [SessionTimeline.awaitRunStop] returned, so a process death *inside* the
  * window submits nothing — no partial submission — and a logout that lands during the
  * wait is caught by [abortIfLoggedOut], which sits between the window and the upload.
@@ -162,7 +162,7 @@ class RunViewModel(
      * Injectable clock/sleeper for the 5-stage lifecycle: production [WallClock] really
      * sleeps the run's duration (stage 3, README:43-44 — a 760 s run occupies the
      * worker thread for ~13 min), while tests pass a [FakeSessionClock] so the silence
-     * window costs no wall time. The App-side process-lifetime limitation ofthat wait
+     * window costs no wall time. The App-side process-lifetime limitation of that wait
      * is documented on the class KDoc (a foreground-service follow-up, not built here).
      */
     private val clock: SessionClock = WallClock,
@@ -179,7 +179,7 @@ class RunViewModel(
         private set
 
     /**
-     * The 5-stage lifecycle record of the most recentrun ([SessionTimeline]): every
+     * The 5-stage lifecycle record of the most recent run ([SessionTimeline]): every
      * HTTP leg with its stage and instant plus the silence window's bounds. The offline
      * ordering test brackets the whole session with it (retro-anomaly diagnosis §1
      * row 13), and it is the seam a future 导出诊断 couldpublish.
@@ -209,10 +209,10 @@ class RunViewModel(
     }
 
     /** The brief's `run` pipeline; see the class KDoc for the gate ordering. */
-    private fun pipeline(distanceM: Int,durationSec: Int) {
+    private fun pipeline(distanceM: Int, durationSec: Int) {
         // Fix (invalidate in-flight work on logout): captured at task start; every
         // token-taking leg below re-compares it, so a pipeline that outlived its logout
-        // can neither re-install the dead token intothe shared ApiClient nor submit.
+        // can neither re-install the dead token into the shared ApiClient nor submit.
         val startEpoch = SessionEpoch.current
         set(RunState.Running)
         try {
@@ -221,7 +221,7 @@ class RunViewModel(
             val timeline = SessionTimeline(clock)
             lastTimeline = timeline
 
-            // ── Stage 1 — cold start& time sync (README:31-34) ──
+            // ── Stage 1 — cold start & time sync (README:31-34) ──
             val skewMs = stages.syncSkewMs()
             timeline.record(SessionStage.COLD_START, "gmttime")
             log("sync: server clock skew $skewMs ms")
@@ -230,7 +230,7 @@ class RunViewModel(
             stages.coldStart(token) // startup/pv + user/info, fail-silent in core
             timeline.record(SessionStage.COLD_START, "startup/pv+user/info")
 
-            // ── Stage 2 — pre-flight rules& page exposure (README:36-41) ──
+            // ── Stage 2 — pre-flight rules & page exposure (README:36-41) ──
             if (abortIfLoggedOut(startEpoch, "预取")) return
             stages.preFlight(token) // home/page + getPersonalSemesterInfo + exposure
             timeline.record(SessionStage.PRE_FLIGHT, "home/page+semester+exposure")
@@ -246,20 +246,20 @@ class RunViewModel(
             timeline.record(SessionStage.PRE_FLIGHT, "rules/fence/points")
             log(
                 "rule: campus unid $selectUnid, window ${policy.validFromHour}-${policy.validToHour} h, " +
-                    "pace ${policy.paceMinSecPerKm}-${policy.paceMaxSecPerKm} s/km," +
+                    "pace ${policy.paceMinSecPerKm}-${policy.paceMaxSecPerKm} s/km, " +
                     "minDistance ${policy.minDistancePerRunM} m, dayGoal ${policy.maxDistancePerRunM} m, " +
                     "dailyLimit ${policy.dailyRunLimit}",
             )
 
-            // No advertised rule body→ outside the window or session rejected (CLI gate).
-            if (policy.paceMinSecPerKm == 0 && policy.paceMaxSecPerKm == 0&&
+            // No advertised rule body → outside the window or session rejected (CLI gate).
+            if (policy.paceMinSecPerKm == 0 && policy.paceMaxSecPerKm == 0 &&
                 policy.validFromHour == 0 && policy.validToHour == 0
             ) {
                 fail("未取得学校规则（不在本校跑步时段，或会话已失效），已拒绝提交")
                 return
             }
 
-            //每日次数上限 fail-closed admission: latest() hands back only the newest row,
+            // 每日次数上限 fail-closed admission: latest() hands back only the newest row,
             // so today's run COUNT (what an advertised limit needs) is not derivable here.
             if (policy.dailyRunLimit > 0) {
                 fail(
@@ -284,7 +284,7 @@ class RunViewModel(
             // an EMPTY five-point answer leaves nothing to synthesize. Refuse HERE — in
             // Chinese, with what was seen logged for 导出诊断 — before the synthesizer's
             // English `require` (or any OBS/upload work) can surface. Parity: CLI `Main.kt`.
-            if (policy.fence.size < 3&& checkpoints.isEmpty()) {
+            if (policy.fence.size < 3 && checkpoints.isEmpty()) {
                 refuseNoGeometry(policy, checkpoints)
                 return
             }

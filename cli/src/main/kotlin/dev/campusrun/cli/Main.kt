@@ -284,7 +284,7 @@ internal fun executeRun(
         deviceId = deviceHeaders["DeviceId"].orEmpty(),
         log = log,
     )
-    val refresh = RunRefreshClient(api,log)
+    val refresh = RunRefreshClient(api, log)
     val timeSync = TimeSync(api)
 
     // ── Stage 1 — cold start & time sync (README:31-34) ──────────────────────────
@@ -326,7 +326,7 @@ internal fun executeRun(
             "dailyLimit ${policy.dailyRunLimit}",
     )
     log(
-        "geometry: fence ${policy.fence.size}, required ${policy.requiredPoints.size}, "+
+        "geometry: fence ${policy.fence.size}, required ${policy.requiredPoints.size}, " +
             "optional ${policy.optionalPoints.size}",
     )
 
@@ -335,10 +335,10 @@ internal fun executeRun(
     // absent (run window passed, or the session was rejected) — same refusal, clearer stage.
     if (policy.paceMinSecPerKm == 0 && policy.paceMaxSecPerKm == 0 &&
         policy.validFromHour == 0 && policy.validToHour == 0
-    ){
+    ) {
         throw StageFailure(
             "policy",
-            "no rule bodyadvertised (outside the school run window, or session rejected) — not submitting",
+            "no rule body advertised (outside the school run window, or session rejected) — not submitting",
         )
     }
 
@@ -359,7 +359,7 @@ internal fun executeRun(
     // No server-side polygon (geoFences = null, the live school): derive synthesis
     // geometry from the issued checkpoints. The REAL policy still drives validation
     // (empty fence -> no 出围栏 rule) and settlement — nothing fence-derived is submitted.
-    val checkpoints =policy.requiredPoints + policy.optionalPoints
+    val checkpoints = policy.requiredPoints + policy.optionalPoints
 
     // Friendly precondition gate (parity with the App's RunViewModel; 11-25 incident): a
     // five-point answer that came back EMPTY on ano-fence school leaves no geometry to
@@ -374,10 +374,10 @@ internal fun executeRun(
         policy.fence.size >= 3 -> policy.fence
         checkpoints.isNotEmpty() -> deriveFence(checkpoints)
         else -> policy.fence
-}
+    }
     if (geometryFence !== policy.fence) {
         log(
-            "synth: derived ${geometryFence.size}-point fence around ${checkpoints.size} checkpoints "+
+            "synth: derived ${geometryFence.size}-point fence around ${checkpoints.size} checkpoints " +
                 "(school advertises no geoFences)",
         )
     }
@@ -394,11 +394,11 @@ internal fun executeRun(
         return RunOutcome(
             skewMs,
             policy,
-            // Synthesis has not run yet behind a pre-flight refusal:0 samples, not a
+            // Synthesis has not run yet behind a pre-flight refusal: 0 samples, not a
             // track the pipeline never built.
             sampleCount = 0,
             violations = listOf(message),
-            uploaded= false,
+            uploaded = false,
             rrid = null,
             record = null,
             timeline = timeline,
@@ -421,8 +421,8 @@ internal fun executeRun(
     // NOTHING may leave the device in between — the timeline records every leg, so a
     // violation would landin `timeline.silenceViolations` (asserted empty offline).
     val window = timeline.startRunWindow(durationSec, skewMs, policy.sportStartTimeMs)
-        timeline.sportStartNote?.let { note -> log(note) }
-    log("silence:run window ${window.startTimeMs}..${window.stopTimeMs} (${durationSec}s, no HTTP)")
+    timeline.sportStartNote?.let { note -> log(note) }
+    log("silence: run window ${window.startTimeMs}..${window.stopTimeMs} (${durationSec}s, no HTTP)")
 
     // Route through ALL issued checkpoints whenthe geometry can host it — upstream's
     // builder uses every checkpoint as a waypoint and its consistency check demands the
@@ -441,7 +441,7 @@ internal fun executeRun(
             // unreachable here — detect it STRUCTURALLY (the fence handed to synthesis
             // has < 3 points) rather than pattern-matching the synthesizer's English
             // require text, so its raw wording can never reach the operator's output.
-            if (geometryFence.size< 3) {
+            if (geometryFence.size < 3) {
                 log(noGeometryDiagnosis(policy, checkpoints))
                 throw StageFailure("synth", NO_GEOMETRY_MESSAGE)
             }
@@ -480,11 +480,11 @@ internal fun executeRun(
     // samples and logs it — the arithmetic above is untouched by design (see KDoc).
     val skew2 = timeSync.serverOffsetMs()
     timeline.record(SessionStage.POST_RUN, "gmttime#2")
-    SessionTimeline.skewDriftWarning(skewMs, skew2)?.let { warning ->log(warning) }
+    SessionTimeline.skewDriftWarning(skewMs, skew2)?.let { warning -> log(warning) }
 
     val handle = RunUploader(api, NetSecKit, Signer, timeSync)
         .uploadTrack(token, track, policy, window) // stage: upload
-    timeline.record(SessionStage.POST_RUN,"obs/credential+PUT")
+    timeline.record(SessionStage.POST_RUN, "obs/credential+PUT")
     log("upload: OBS push accepted, uuid ${handle.uuid}")
 
     val body = Json.parseToJsonElement(
@@ -503,7 +503,7 @@ internal fun executeRun(
     )
 
     // ── Stage 5 — post-run refresh (README:53-54) ────────────────────────────────
-    refresh.refresh(token) // home dashboard+ rundetail config + credit popup
+    refresh.refresh(token) // home dashboard + rundetail config + credit popup
     timeline.record(SessionStage.POST_RUN_REFRESH, "home/page+rundetail+popup")
     telemetry.sendPageExposure(token.unid) // upstream client.py:223 closes with an exposure
     timeline.record(SessionStage.POST_RUN_REFRESH, "datacollection/pv")

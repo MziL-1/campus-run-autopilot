@@ -106,7 +106,14 @@ object TrackSynthesizer {
     /** AR(1) coefficient of the accuracy drift — lag-1 correlation ≈ 0.92. */
     private const val ACCURACY_PHI = 0.92
     private const val ACCURACY_MEAN_M = 11.0
-    private const val ACCURACY_SD_M = 7.0
+    /**
+     * Innovation sd of the accuracy AR(1). The 4-18 m band is mean ± 7 m, so sd=7 would
+     * clip at ±1σ (~32 % of samples land on an exact boundary — a bimodal histogram
+     * spike the type-0 sweep can key on). sd=2.6 puts the band at ±2.69σ: clipped
+     * samples are ~1 % even with lag-1 correlation (~0.92) stretching excursions,
+     * lag-1 stays pinned at φ, and the seeded AR(1) draw order is unchanged.
+     */
+    private const val ACCURACY_SD_M = 2.6
 
     /** Per-lap radial shrink of UNPINNED slots (lap1 onward): geometry never repeats. */
     private const val LAP_SHRINK_MIN = 0.015

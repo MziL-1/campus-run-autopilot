@@ -373,7 +373,7 @@ class RunViewModelTest {
             record = RunRecord(id = "9010", distanceM = 2030, valid = true, startTimeMs = PAST_MS),
             clock = clock,
         )
-        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock= clock)
+        val vm = RunViewModel(fake, TOKEN, DIRECT, settleWaitMs = 0, clock = clock)
 
         vm.startRun(distanceM = 2030, durationSec = 760)
 

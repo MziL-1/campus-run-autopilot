@@ -4,6 +4,8 @@ import dev.campusrun.core.policy.LatLng
 import dev.campusrun.core.policy.RunPolicy
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import kotlin.math.acos
+import kotlin.math.sqrt
 
 /**
  * GPS/motion realism properties of [TrackSynthesizer] — the statistical fingerprints the
@@ -105,6 +107,29 @@ validFromHour = 10,
         )
     }
 
+    /**
+     * Type-0 hardening: the AR(1) must not dump a visible mass of samples onto the
+     * clipped boundaries. With the old sd=7 and a mean-11 / [4,18] band (mean ± 1σ)
+     * ~35 % of every seed's accuracy landed on EXACTLY 4.0 or 18.0 — a bimodal
+     * histogram spike a semester-level sweep can key on. sd=2.6 (band ± 2.69σ) makes
+     * clipping rare even though lag-1 ≈ 0.92 stretches excursions. ≥ 900 samples
+     * over three seeds; lag-1 > 0.3 and the band are pinned by the test above.
+     */
+    @Test
+    fun `accuracy clipping is rare across seeds`() {
+        for (seed in listOf(42L, 1L, 20261213L)) {
+            val track = TrackSynthesizer.synthesize(pinnedPolicy, 2000, 1000, seed)
+            assertTrue(track.size >= 900, "seed $seed produced only ${track.size} samples")
+            val clipped = track.count { it.accuracyM == 4.0 || it.accuracyM == 18.0 }
+            val fraction = clipped.toDouble() / track.size
+            assertTrue(
+                fraction < 0.05,
+                "seed $seed clipped $clipped/${track.size} (${"%.2f".format(fraction * 100)}%) " +
+                    "accuracy samples onto 4.0/18.0 — a boundary spike is a type-0 tell",
+            )
+        }
+    }
+
     /** Diagnosis row 5: start-walk ramp + near-zero checkpoint dwell must exist. */
     @Test
     fun `walk-in ramp and checkpoint dwell break the constant speed envelope`() {
@@ -120,6 +145,76 @@ validFromHour = 10,
             "start-walk ramp missing: first=${pinnedTrack.first().speedMps} vs median=$median m/s",
         )
         assertTrue(speeds.max() > 1.8, "the running section must still run, max=${speeds.max()} m/s")
+    }
+
+    /**
+     * Cheap extremes guard (P0-a's sanctioned 7th-test relaxation bounds ≥ 75 % of
+     * samples in-window but never bounds a SINGLE pathological one). Construction
+     * makes this impossible today; this pins it so a future refactor cannot emit a
+     * zero/negative/NaN speed at a dwell or a skipped sample.
+     */
+    @Test
+    fun `every sample speed is positive and finite`() {
+        pinnedTrack.forEachIndexed { index, point ->
+            assertTrue(
+                point.speedMps > 0.0 && point.speedMps.isFinite(),
+                "sample $index (t=${point.elapsedSec}s) has speed ${point.speedMps} m/s",
+            )
+        }
+    }
+
+    /**
+     * The other half of the single-sample guard: no teleport. Even across a skipped
+     * second (up to a 4 s elapsed gap) a 1 Hz sample cannot move more than a generous
+     * 15 m — the measured seeded maximum is ~6.5 m. Dwells/walk dips stay legal; only
+     * extremes are bounded, so the mandated in-window dips are unaffected.
+     */
+    @Test
+    fun `no consecutive sample teleports`() {
+        pinnedTrack.zipWithNext { a, b ->
+            val metres = Geo.distanceM(LatLng(a.lat, a.lng), LatLng(b.lat, b.lng))
+            assertTrue(
+                metres < 15.0,
+                "sample ${b.elapsedSec}s jumps ${"%.2f".format(metres)} m from t=${a.elapsedSec}s",
+            )
+        }
+    }
+
+    /**
+     * P0-a added corner deceleration with no independent pin. Turn angles are measured
+     * from the emitted positions themselves (no private seams): a 20-90° turn at an
+     * unpinned vertex is a corner (sharp reversals ≥ 90° coincide with pinned
+     * checkpoints where the dwell dominates). The corner loop multiplies the pace
+     * shape by depth 0.55-0.80 at the vertex, so at least one such sample must sit
+     * meaningfully below the run median; with the loop deleted the slowest one rises
+     * to ~0.93× the median and this assertion fails (verified empirically).
+     */
+    @Test
+    fun `corner slowdown leaves a deterministic speed dip`() {
+        data class Turn(val degrees: Double, val speed: Double)
+        val turns = ArrayList<Turn>()
+        for (i in 1 until pinnedTrack.size - 1) {
+            val a = pinnedTrack[i - 1]
+            val b = pinnedTrack[i]
+            val c = pinnedTrack[i + 1]
+            val axLat = (b.lat - a.lat) * 111_320.0
+            val axLng = (b.lng - a.lng) * 85_000.0
+            val bxLat = (c.lat - b.lat) * 111_320.0
+            val bxLng = (c.lng - b.lng) * 85_000.0
+            val la = sqrt(axLat * axLat + axLng * axLng)
+            val lb = sqrt(bxLat * bxLat + bxLng * bxLng)
+            if (la < 1e-9 || lb < 1e-9) continue
+            val cosA = ((axLat * bxLat + axLng * bxLng) / (la * lb)).coerceIn(-1.0, 1.0)
+            turns += Turn(Math.toDegrees(acos(cosA)), b.speedMps)
+        }
+        val corners = turns.filter { it.degrees in 20.0..90.0 }
+        assertTrue(corners.isNotEmpty(), "the seeded track has no moderate-turn corner samples")
+        val median = pinnedTrack.map { it.speedMps }.sorted()[pinnedTrack.size / 2]
+        val slowest = corners.minOf { it.speed }
+        assertTrue(
+            slowest < 0.75 * median,
+            "corner slowdown missing: slowest 20-90° turn sample $slowest m/s vs median $median m/s",
+        )
     }
 
     /** Diagnosis row 6: lap 2 must not retrace lap 1's geometry. */
@@ -157,11 +252,17 @@ validFromHour = 10,
      * Diagnosis row 4: occasional dropped samples inside the 1 Hz envelope (a duplicate
      * timestamp is illegal on the wire — upstream `check_track` rejects non-strictly-
      * increasing times), while the run still starts at 0 and ends at `durationSec`.
+     *
+     * Envelope alignment (type-0 hardening): the generator drops each inner second
+     * i.i.d. with p=0.02 and no hard cap, so this test bounds the practical tail at
+     * THREE consecutive misses (elapsed gap ≤ 4 s). `GpsFingerprintTest` pins the
+     * matching wire-time bound (Δ ≤ 4600 ms = 4 s gap + 2×300 ms jitter); the two
+     * tests must not contradict at the boundary.
      */
     @Test
     fun `the 1 Hz grid loses the occasional sample`() {
         assertTrue(
-pinnedTrack.size < 901,
+            pinnedTrack.size < 901,
             "expected at least one dropped sample, got ${pinnedTrack.size}/901",
         )
         val gaps = pinnedTrack.zipWithNext { a, b -> b.elapsedSec - a.elapsedSec }

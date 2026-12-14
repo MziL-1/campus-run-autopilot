@@ -1,5 +1,6 @@
 package dev.campusrun.cli
 
+import dev.campusrun.core.diag.RedactedLog
 import dev.campusrun.core.policy.RunPolicyValidator
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
@@ -39,11 +40,17 @@ import kotlin.random.Random
  * window the rule body is absent and the run stops at the `policy` stage), daily ≤ 1.
  *
  * The daily ≤ 1 rule no longer rests on an operator assertion: `executeRun` reads the
- * newest history record immediately before uploading and refuses when it is already
- * today's (`dailySelfLimitRefusal`), and this test additionally demands an explicit
+ * newest history record during PRE-FLIGHT (before the silence window opens — not
+ * immediately before uploading) and refuses when it is already today's
+ * (`dailySelfLimitRefusal`), and this test additionally demands an explicit
  * `CAMPUS_ALLOW_LIVE_SUBMIT=1` confirmation before it may spend the daily budget at all.
  * `runsToday` is therefore left `null` (unknown, fail-closed against any advertised
  * server-side limit) instead of being hardcoded to 0.
+ *
+ * **Wall-clock cost:** a live run holds the physical silence window for its whole
+ * duration (`:cli:liveTest --time 760` ⇒ ~13 minutes of real sleep with ZERO HTTP).
+ * This is not a 3-second protocol check — budget a full quarter-hour and keep the
+ * process alive; the offline suite injects a fake clock and never sleeps.
  */
 @Tag("live")
 @EnabledIfEnvironmentVariable(named = "CAMPUS_PHONE", matches = ".+")
@@ -65,15 +72,22 @@ class LiveRunTest {
             )
 
         val logLines = mutableListOf<String>()
-        val outcome = executeRun(
-            token = token,
-            distanceM = LIVE_DISTANCE_M,
-            durationSec = LIVE_DURATION_SEC,
-            seed = Random.nextLong(),
-            runsToday = null,
-            log = logLines::add,
-        )
-        logLines.forEach { println("[live] $it") }
+        val outcome = try {
+            executeRun(
+                token = token,
+                distanceM = LIVE_DISTANCE_M,
+                durationSec = LIVE_DURATION_SEC,
+                seed = Random.nextLong(),
+                runsToday = null,
+                log = logLines::add,
+            )
+        } finally {
+            // A StageFailure (policy/gate/synth/settle) must not swallow the evidence:
+            // the `rule:` line was lost in both failed verification attempts, costing
+            // a diagnostic cycle. Print on EVERY exit, redacted through the app's own
+            // helper — no phone/token/uid can reach the operator's console.
+            logLines.forEach { println("[live] ${RedactedLog.sanitize(it)}") }
+        }
 
         // Submission flow: gate passed, OBS accepted, settle rrid, verify id all logged above.
         assertTrue(outcome.violations.isEmpty(), "gate refused submission: ${outcome.violations}")
