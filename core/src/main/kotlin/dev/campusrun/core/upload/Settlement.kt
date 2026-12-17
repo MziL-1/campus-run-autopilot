@@ -65,7 +65,8 @@ import kotlin.math.sqrt
  *   10 s steps with the last clamped to `startTime+duration`.
  * - `laps_json` splits at whole kilometres with a final partial lap.
  *
- * ### Field derivations (upstream formulas, unchanged — except `speed`, see below)
+ * ### Field derivations (upstream formulas, unchanged — except `speed` and the three
+ * display metrics, see below)
  *
  * ```text
  * durationSec = last.elapsedSec - first.elapsedSec      (1 Hz TrackPoint samples)
@@ -75,6 +76,9 @@ import kotlin.math.sqrt
  * speed       = round(durationSec * 1e6 / (60 * totalDis))   PACE — DELIBERATE DEVIATION
  * complete    = totalDis >= selDistance && durationSec >= selRunTime (builder.py:159)
  * unCompleteReason = 0 if complete else 10              (builder.py:160)
+ * calorie     = round(totalDis * 0.0627 * jitter)            — DELIBERATE DEVIATION
+ * avgPower    = round(km/h * 20.4 * jitter)                  — DELIBERATE DEVIATION
+ * totalAscent = round(EMA(0.12) ascent of the emitted bdA)   — DELIBERATE DEVIATION
  * ```
  *
  * ### Why `speed` deviates from upstream `builder.py:162`
@@ -87,8 +91,21 @@ import kotlin.math.sqrt
  * fails ⇒ 成绩无效 on every real record, while the true pace 6'14"/km ∈ [3'00", 10'00"]
  * passes. Full evidence chain: `.superpowers/sdd/pace-diagnosis.md` (root cause §3).
  * Hence this build emits **pace in min/km ×1000** instead — a deliberate, documented
- * divergence from `builder.py:162`, not a porting slip; every other field stays
- * byte-identical to upstream.
+ * divergence from `builder.py:162`, not a porting slip.
+ *
+ * ### Why `calorie` / `avgPower` / `totalAscent` deviate from the upstream constants
+ *
+ * Upstream ships fixed values (`calorie = 135`, `avgPower = 150`, `totalAscent = 0`).
+ * Those are statics from `builder.py`, not measurements: a record that emits an
+ * 88–102 m `bdA` altitude series and per-lap `elevationGain` while reporting
+ * `totalAscent = 0`, or a fixed 150 W regardless of the pace it just reported, contradicts
+ * its own payload — and identical values on every record are their own fingerprint. The real App record
+ * (`rrid=1393052063`: 2026.7 m / 633 s / 11.52 km/h) reports `calorie = 127`,
+ * `avgPower = 235`, `totalAscent = 10`, which reproduce as
+ * `totalDis × 0.0627`, `km/h × 20.4`, and the exponential-smoothed (α = 0.12) ascent of
+ * that record's own `bdA` series. This build emits those three derivations, with a small
+ * deterministic ±6 % jitter keyed off `startTime` so consecutive runs do not repeat
+ * byte-identical display metrics.
  *
  * `stopTime - startTime == durationSec * 1000` is enforced like upstream
  * `consistency.validate_totals` (the same check [UploadHandle] already guarantees).
@@ -97,10 +114,9 @@ import kotlin.math.sqrt
  *
  * Upstream takes these from the school rule body, which [RunPolicy] (Task 6) does not
  * carry, so the upstream builder *defaults* are used: `selDistance = 2000`,
- * `selRunTime = 0`, `policy = 1`, `sportType = 1` (计分跑), `calorie = 135`,
- * `avgPower = 150`. The settlement salt comes from `params.signSalt`, whose value is
- * byte-identical to upstream `running/config.py` `SPORT_STATIC_SALT`
- * (`2slhe02lsfiwowlcixisla_sls-_slaor`).
+ * `selRunTime = 0`, `policy = 1`, `sportType = 1` (计分跑). The settlement salt comes from
+ * `params.signSalt`, whose value is byte-identical to upstream `running/config.py`
+ * `SPORT_STATIC_SALT` (`2slhe02lsfiwowlcixisla_sls-_slaor`).
  */
 object Settlement {
 
@@ -109,8 +125,6 @@ object Settlement {
     private const val SEL_RUN_TIME_S = 0
     private const val POLICY_FLAG = 1
     private const val SPORT_TYPE = 1
-    private const val CALORIE = 135
-    private const val AVG_POWER = 150
 
     private const val MAX_RUN_TIME = 7200
     private const val MIN_STEPS = 2000
@@ -137,9 +151,9 @@ object Settlement {
         // The 31 upstream sign fields, in upstream sign_map order (builder.py:165-197).
         val signValues = linkedMapOf<String, JsonElement>(
             "address" to JsonPrimitive(""),
-            "avgPower" to JsonPrimitive(AVG_POWER),
+            "avgPower" to JsonPrimitive(artifacts.avgPower),
             "avgStepFreq" to JsonPrimitive(avgStepFreq(totals)),
-            "calorie" to JsonPrimitive(CALORIE),
+            "calorie" to JsonPrimitive(artifacts.calorie),
             "complete" to JsonPrimitive(complete),
             "errorCode" to JsonPrimitive(0),
             "faceCheck" to JsonPrimitive(0),
@@ -156,7 +170,7 @@ object Settlement {
             "status" to JsonPrimitive(1),
             "stopTime" to JsonPrimitive(handle.stopTimeMs),
             "themeId" to JsonPrimitive(0),
-            "totalAscent" to JsonPrimitive(0),
+            "totalAscent" to JsonPrimitive(artifacts.totalAscent),
             "totalDis" to JsonPrimitive(totals.totalDis),
             "totalSteps" to JsonPrimitive(totals.totalSteps),
             "totalTime" to JsonPrimitive(totals.durationSec),
@@ -289,6 +303,10 @@ internal data class ObsArtifacts(
     val stepBuckets: JsonArray,
     val segmentJson: JsonArray,
     val lapsJson: JsonArray,
+    /** Settlement-only display metrics, derived from THIS run (see [Settlement] KDoc). */
+    val calorie: Int,
+    val avgPower: Int,
+    val totalAscent: Int,
 )
 
 /**
@@ -378,6 +396,9 @@ internal fun buildObsArtifacts(
         stepBuckets = stepBuckets,
         segmentJson = segmentJson,
         lapsJson = lapsJson,
+        calorie = calorieKcal(totals, startTimeMs),
+        avgPower = avgPowerWatts(totals, startTimeMs),
+        totalAscent = totalAscentMeters(chrono),
     )
 }
 
@@ -985,6 +1006,56 @@ private fun JsonObject.intContent(key: String): Int? {
 
 private const val RADIUS_DEFAULT = 3.7900925
 private const val SIGN_FIELD_COUNT = 31
+
+/**
+ * Display metrics derived from the run instead of upstream's fixed `calorie = 135` /
+ * `avgPower = 150` / `totalAscent = 0`. The coefficients reproduce the real App record
+ * `rrid=1393052063` (2026.7 m / 633 s → `calorie = 127`, `avgPower = 235`,
+ * `totalAscent = 10`); see the `Settlement` KDoc for the full evidence.
+ */
+private const val CALORIE_PER_METER = 0.0627
+private const val POWER_WATTS_PER_KMH = 20.4
+private const val ASCENT_SMOOTHING = 0.12
+private const val METRIC_JITTER_SPREAD = 0.06
+
+/**
+ * Deterministic ±[METRIC_JITTER_SPREAD] multiplier keyed off the run's start second, so
+ * two runs of the same shape do not publish byte-identical display metrics while a single
+ * run stays reproducible for the golden vectors. `slot` is 0..96 → factor 0.94..1.06.
+ */
+private fun metricJitter(startTimeMs: Long, salt: Long): Double {
+    val slot = Math.floorMod(startTimeMs / 1000L + salt * 7919L, 97L)
+    return 1.0 + ((slot - 48L).toDouble() / 48.0) * METRIC_JITTER_SPREAD
+}
+
+private fun calorieKcal(totals: TrackTotals, startTimeMs: Long): Int =
+    pyRound(totals.totalDis * CALORIE_PER_METER * metricJitter(startTimeMs, 1L)).toInt()
+        .coerceAtLeast(1)
+
+private fun avgPowerWatts(totals: TrackTotals, startTimeMs: Long): Int {
+    val kmPerHour = totals.totalDis * 3.6 / totals.durationSec
+    return pyRound(kmPerHour * POWER_WATTS_PER_KMH * metricJitter(startTimeMs, 2L)).toInt()
+        .coerceAtLeast(1)
+}
+
+/**
+ * The App's `totalAscent`: the emitted `bdA` series smoothed exponentially (α = [ASCENT_SMOOTHING])
+ * with only the upward movement summed. Raw positive deltas of the same series over-report
+ * (53.66 on the real record) because GPS altitude noise is not monotone; the smoothing is what
+ * turns that into the reported 10 m.
+ */
+private fun totalAscentMeters(chrono: List<RawRunPoint>): Int {
+    if (chrono.size < 2) return 0
+    var smooth = chrono.first().bdA
+    var previous = smooth
+    var gain = 0.0
+    for (i in 1 until chrono.size) {
+        smooth += ASCENT_SMOOTHING * (chrono[i].bdA - smooth)
+        if (smooth > previous) gain += smooth - previous
+        previous = smooth
+    }
+    return pyRound(gain).toInt().coerceAtLeast(0)
+}
 
 /**
  * Float guard on the floor() boundary derivation: cumulativemetres/step sums carry

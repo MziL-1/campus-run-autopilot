@@ -102,9 +102,9 @@
       "fieldCount": 31,
       "fields": [
         "address=",
-        "avgPower=150",
+        "avgPower=193",
         "avgStepFreq=156",
-        "calorie=135",
+        "calorie=131",
         "complete=true",
         "errorCode=0",
         "faceCheck=0",
@@ -121,7 +121,7 @@
         "status=1",
         "stopTime=1750124216000",
         "themeId=0",
-        "totalAscent=0",
+        "totalAscent=18",
         "totalDis=2084",
         "totalSteps=1976",
         "totalTime=760",
@@ -133,8 +133,8 @@
         "validDis=2084",
         "validTime=760"
       ],
-      "signature": "4975d6449d77ece1dcda37f7dbffe703",
-      "originalSign": "address=&avgPower=150&avgStepFreq=156&calorie=135&complete=true&errorCode=0&faceCheck=0&geeToken=&getPrize=false&goalId=null&policy=1&selDistance=2000&selRunTime=0&selectedUnid=55001&speed=6078&sportType=1&startTime=1750123456000&status=1&stopTime=1750124216000&themeId=0&totalAscent=0&totalDis=2084&totalSteps=1976&totalTime=760&uid=90001&unCompleteReason=0&unauthorized=0&useMobilityTools=0&uuid=0b9c2f8e-4b6a-4f1e-9d2c-7a5e3f1b8c4d&validDis=2084&validTime=760",
+      "signature": "2de17a606dd9db690eefbc14f2e03851",
+      "originalSign": "address=&avgPower=193&avgStepFreq=156&calorie=131&complete=true&errorCode=0&faceCheck=0&geeToken=&getPrize=false&goalId=null&policy=1&selDistance=2000&selRunTime=0&selectedUnid=55001&speed=6078&sportType=1&startTime=1750123456000&status=1&stopTime=1750124216000&themeId=0&totalAscent=18&totalDis=2084&totalSteps=1976&totalTime=760&uid=90001&unCompleteReason=0&unauthorized=0&useMobilityTools=0&uuid=0b9c2f8e-4b6a-4f1e-9d2c-7a5e3f1b8c4d&validDis=2084&validTime=760",
       "inputs": {
         "track": {
           "durationSec": 760,
@@ -166,6 +166,9 @@
           "totalSteps": 1976,
           "avgStepFreq": 156,
           "speed": 6078,
+          "calorie": 131,
+          "avgPower": 193,
+          "totalAscent": 18,
           "complete": true,
           "unCompleteReason": 0
         }

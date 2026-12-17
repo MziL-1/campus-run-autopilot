@@ -52,6 +52,14 @@ The signature vectors (``vectors/sign.json``) come from the same unmodified tree
   therefore overridden with the Kotlin port's pace formula *after* the upstream
   derivations -- see ``.superpowers/sdd/pace-diagnosis.md`` (root cause §3) and the
   comment on ``pace_milli`` below.
+  **The track-derived case also overrides ``calorie`` / ``avgPower`` / ``totalAscent``.**
+  Upstream ships fixed ``135`` / ``150`` / ``0`` regardless of the run; those contradict the
+  payload's own pace and ``bdA`` altitude series and repeat identically on every record. The
+  real App record (rrid=1393052063: 2026.7 m / 633 s) reports ``127`` / ``235`` / ``10``,
+  reproduced by ``calorie_kcal`` / ``avg_power_watts`` / ``total_ascent_m`` — Python mirrors
+  of ``Settlement.calorieKcal`` / ``avgPowerWatts`` / ``totalAscentMeters``, pinned into the
+  sign_map before the digests so the golden covers the emitted values. The two signer-only
+  cases keep arbitrary values (they exercise the digest, not the derivation).
 
 Run: python tools/gen-vectors.py
 Out: core/src/test/resources/vectors/netsec.json
@@ -63,6 +71,7 @@ import base64
 import importlib.util
 import itertools
 import json
+import math
 import sys
 import types
 from pathlib import Path
@@ -533,6 +542,65 @@ def pace_milli(total_dis, duration_sec):
     return round(duration_sec * 1_000_000 / (60 * total_dis))
 
 
+CALORIE_PER_METER = 0.0627
+POWER_WATTS_PER_KMH = 20.4
+ASCENT_SMOOTHING = 0.12
+METRIC_JITTER_SPREAD = 0.06
+
+
+def metric_jitter(start_ms, salt):
+    """Mirror of ``Settlement.metricJitter``: 0.94..1.06 keyed off the start second."""
+    slot = (start_ms // 1000 + salt * 7919) % 97
+    return 1.0 + ((slot - 48) / 48.0) * METRIC_JITTER_SPREAD
+
+
+def calorie_kcal(total_dis, start_ms):
+    """Mirror of ``Settlement.calorieKcal`` (deviation from ``builder.py``'s fixed 135)."""
+    return max(1, round(total_dis * CALORIE_PER_METER * metric_jitter(start_ms, 1)))
+
+
+def avg_power_watts(total_dis, duration_sec, start_ms):
+    """Mirror of ``Settlement.avgPowerWatts`` (deviation from ``builder.py``'s fixed 150)."""
+    km_per_hour = total_dis * 3.6 / duration_sec
+    return max(1, round(km_per_hour * POWER_WATTS_PER_KMH * metric_jitter(start_ms, 2)))
+
+
+def _round2(value):
+    """``Settlement.round2``: Java ``Math.round(v * 100) / 100`` (half-up, not half-even)."""
+    return math.floor(value * 100 + 0.5) / 100.0
+
+
+def _altitude_at(t):
+    """Mirror of ``Settlement.altitudeAt`` -- the synthetic ``bdA`` series."""
+    return _round2(
+        94.5
+        + 3.5 * math.sin(2 * math.pi * t / 190.0 + 0.6)
+        + 1.5 * math.sin(2 * math.pi * t / 67.0 + 1.1)
+        + 0.6 * math.sin(2 * math.pi * t / 23.0)
+    )
+
+
+def total_ascent_m(duration_sec):
+    """Mirror of ``Settlement.totalAscentMeters`` over the run_data elapsed grid.
+
+    The grid is the one ``buildRunDataPoints`` emits: ``-13`` (type 5), ``-6`` (id 1),
+    ``3, 8, ... < duration`` (5 s regular samples) and ``duration`` (type 6). Upstream's
+    fixed ``totalAscent = 0`` contradicts a payload whose own ``bdA`` series and per-lap
+    ``elevationGain`` move; the real App record (rrid=1393052063) reports 10 m, which this
+    exponential smoothing (alpha 0.12) of that record's ``bdA`` reproduces.
+    """
+    grid = [-13, -6] + list(range(3, duration_sec, 5)) + [duration_sec]
+    alts = [_altitude_at(t) for t in grid]
+    smooth = previous = alts[0]
+    gain = 0.0
+    for value in alts[1:]:
+        smooth += ASCENT_SMOOTHING * (value - smooth)
+        if smooth > previous:
+            gain += smooth - previous
+        previous = smooth
+    return max(0, round(gain))
+
+
 def settlement_build_case(builder, consistency, models):
     """Track-derived settlement golden for Task 8's Settlement.buildRequest test.
 
@@ -561,7 +629,6 @@ def settlement_build_case(builder, consistency, models):
     uuid_str = "0b9c2f8e-4b6a-4f1e-9d2c-7a5e3f1b8c4d"
     start_ms, stop_ms = 1750123456000, 1750124216000
     sel_distance, sel_run_time, policy = 2000, 0, 1
-    calorie, avg_power = 135, 150
     required_points = [(34.7018, 113.7021), (34.7042, 113.7055)]
 
     if stop_ms - start_ms != duration * 1000:
@@ -580,6 +647,15 @@ def settlement_build_case(builder, consistency, models):
     speed_val = pace_milli(total_dis, duration)
     complete = (total_dis >= sel_distance) and (duration >= sel_run_time)
     un_complete_reason = 0 if complete else 10
+    # Display metrics are the other documented deviation from upstream's fixed
+    # ``calorie = 135`` / ``avgPower = 150`` / ``totalAscent = 0`` (builder.py): the App
+    # derives them from the run, and constants contradict the payload's own pace and
+    # ``bdA`` series. Mirrors of ``Settlement.calorieKcal`` / ``avgPowerWatts`` /
+    # ``totalAscentMeters`` -- like ``speed``, they are applied to the sign_map *before*
+    # the digests so the golden covers the emitted values.
+    calorie = calorie_kcal(total_dis, start_ms)
+    avg_power = avg_power_watts(total_dis, duration, start_ms)
+    total_ascent = total_ascent_m(duration)
 
     sign_map = {
         "address": "",
@@ -602,7 +678,7 @@ def settlement_build_case(builder, consistency, models):
         "status": 1,
         "stopTime": stop_ms,
         "themeId": 0,
-        "totalAscent": 0,
+        "totalAscent": total_ascent,
         "totalDis": total_dis,
         "totalSteps": total_steps,
         "totalTime": duration,
@@ -662,6 +738,8 @@ def settlement_build_case(builder, consistency, models):
             "requiredPoints": [list(p) for p in required_points],
             "derived": {"totalDis": total_dis, "totalSteps": total_steps,
                         "avgStepFreq": avg_step_freq, "speed": speed_val,
+                        "calorie": calorie, "avgPower": avg_power,
+                        "totalAscent": total_ascent,
                         "complete": complete, "unCompleteReason": un_complete_reason},
         },
         "fivePointJson": five_point_json,

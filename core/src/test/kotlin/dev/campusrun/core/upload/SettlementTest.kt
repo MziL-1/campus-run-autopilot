@@ -72,7 +72,8 @@ class SettlementTest {
 
         // Derived totals must equal what the generator derived from the same track.
         val derived = golden.getValue("inputs").jsonObject.getValue("derived").jsonObject
-        listOf("totalDis", "totalSteps", "avgStepFreq", "speed", "unCompleteReason").forEach {
+        listOf("totalDis", "totalSteps", "avgStepFreq", "speed", "calorie", "avgPower",
+               "totalAscent", "unCompleteReason").forEach {
             assertEquals(
                 derived.getValue(it).jsonPrimitive.int,
                 body.getValue(it).jsonPrimitive.int,

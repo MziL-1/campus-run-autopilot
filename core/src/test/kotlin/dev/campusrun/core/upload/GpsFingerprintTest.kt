@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertNotEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.text.SimpleDateFormat
@@ -432,6 +433,56 @@ class GpsFingerprintTest {
         assertTrue(track.size in 800..901, "expected an almost-full 1 Hz track, got ${track.size}")
         assertEquals(0, track.first().elapsedSec)
         assertEquals(900, track.last().elapsedSec)
+    }
+
+    // --- settlement display metrics: derived from the run, not upstream's constants ---
+
+    @Test
+    fun `calorie, avgPower and totalAscent derive from the run itself`() {
+        val totals = deriveTotals(track)
+        val calorie = body.getValue("calorie").jsonPrimitive.int
+        val avgPower = body.getValue("avgPower").jsonPrimitive.int
+        val totalAscent = body.getValue("totalAscent").jsonPrimitive.int
+
+        val kmPerHour = totals.totalDis * 3.6 / totals.durationSec
+        // Real rrid=1393052063 pins the coefficients: 2026.7 m -> 127 kcal (0.0627/m) and
+        // 11.52 km/h -> 235 W (20.4 W per km/h), each with the +-6 % run-keyed jitter.
+        assertTrue(
+            abs(calorie - totals.totalDis * 0.0627) <= totals.totalDis * 0.0627 * 0.06 + 1,
+            "calorie $calorie must track ${totals.totalDis} m x 0.0627 +/-6%",
+        )
+        assertTrue(
+            abs(avgPower - kmPerHour * 20.4) <= kmPerHour * 20.4 * 0.06 + 1,
+            "avgPower $avgPower must track %.2f km/h x 20.4 +/-6%%".format(kmPerHour),
+        )
+        assertNotEquals(150, avgPower, "upstream's fixed 150 W contradicts the emitted pace")
+
+        // totalAscent is the exponentially smoothed (alpha 0.12) ascent of the emitted bdA
+        // series: strictly positive (the series moves), well under the raw positive sum
+        // (GPS noise is not monotone) and never above it.
+        val ascents = wirePoints().sortedBy { it.gainMs }.map { it.bdA }
+        val rawGain = ascents.zip(ascents.drop(1)).sumOf { (a, b) -> maxOf(0.0, b - a) }
+        assertTrue(totalAscent > 0, "a moving bdA series cannot report totalAscent = 0")
+        assertTrue(
+            totalAscent <= rawGain && totalAscent < rawGain * 0.6,
+            "totalAscent $totalAscent must be the smoothed ascent of raw $rawGain",
+        )
+    }
+
+    @Test
+    fun `display metrics differ between runs of the same shape`() {
+        // Three start instants a day apart for the same seeded track: identical display
+        // metrics on every record would themselves be a fingerprint.
+        val metrics = listOf(
+            1_750_123_456_000L,
+            1_750_209_856_000L,
+            1_750_296_256_000L,
+        ).map { start ->
+            val artifacts = buildObsArtifacts(policy, track, start)
+            artifacts.calorie to artifacts.avgPower
+        }
+        assertTrue(metrics.map { it.first }.distinct().size > 1, "calorie repeats: $metrics")
+        assertTrue(metrics.map { it.second }.distinct().size > 1, "avgPower repeats: $metrics")
     }
 
     // --- helpers ---
