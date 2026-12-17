@@ -18,8 +18,10 @@ import dev.campusrun.core.session.SessionTimeline
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.session.WallClock
+import dev.campusrun.core.track.AmapRouteStore
 import dev.campusrun.core.track.RoadNetwork
 import dev.campusrun.core.track.RoadNetworkStore
+import dev.campusrun.core.track.WalkRouteSource
 import dev.campusrun.core.track.TrackSynthesizer
 import dev.campusrun.core.telemetry.RunRefreshClient
 import dev.campusrun.core.telemetry.TelemetryClient
@@ -137,13 +139,18 @@ private fun bundledParams(): ProtocolParams = ProtocolParams(
 internal fun identityDir(): File = File(System.getProperty("user.home"), ".campusrun")
 
 /**
- * Road-network loader for the CLI (plan A): `CAMPUS_ROADNET_FILE` (an Overpass JSON file)
- * wins, else the cache in `~/.campusrun/roadnet/`. `CAMPUS_ROADNET_FETCH=1` allows a
- * one-shot Overpass fetch when the cache is missing; without it a missing cache simply
- * falls back to the synthetic loop (no third-party HTTP during a normal run).
+ * Route-source loader for the CLI (plan A): Amap walking routes win when cached or when
+ * `CAMPUS_AMAP_KEY` is set (fetched once, pre-flight); otherwise the OSM road network
+ * (`CAMPUS_ROADNET_FILE`, or the cache in `~/.campusrun/roadnet/` with
+ * `CAMPUS_ROADNET_FETCH=1`); a miss falls back to the synthetic loop. Credentials stay in
+ * env vars and are never written to disk.
  */
-internal fun defaultRoadNetworkLoader(checkpoints: List<LatLng>): RoadNetwork? {
-    val store = RoadNetworkStore(File(identityDir(), "roadnet"))
+internal fun defaultRoadNetworkLoader(checkpoints: List<LatLng>): WalkRouteSource? {
+    val dir = File(identityDir(), "roadnet")
+    val amapKey = System.getenv("CAMPUS_AMAP_KEY")?.takeIf { it.isNotBlank() }
+    AmapRouteStore(dir).load(checkpoints, apiKey = amapKey, fetchIfMissing = amapKey != null)
+        ?.let { return it }
+    val store = RoadNetworkStore(dir)
     System.getenv("CAMPUS_ROADNET_FILE")?.takeIf { it.isNotBlank() }?.let { path ->
         store.loadFile(File(path))?.let { return it }
     }
@@ -292,7 +299,7 @@ internal fun executeRun(
     params: ProtocolParams = productionParams(),
     telemetryBaseUrl: String = TelemetryClient.HOST_DATAPOINT,
     deviceHeaders: Map<String, String> = deviceHeaders(),
-    roadNetworkLoader: (List<LatLng>) -> RoadNetwork? = ::defaultRoadNetworkLoader,
+    roadNetworkLoader: (List<LatLng>) -> WalkRouteSource? = ::defaultRoadNetworkLoader,
 ): RunOutcome {
     val timeline = SessionTimeline(clock)
     val api = ApiClient(params = params, deviceHeaders = deviceHeaders)

@@ -92,7 +92,7 @@ class RoadNetworkTest {
         val network = RoadNetwork.fromOverpassJson(overpassJson())!!
         val cp0 = LatLng(34.74852, 113.6149)
         val cp1 = LatLng(34.74948, 113.6151)
-        assertNull(network.routeLoop(listOf(cp0, cp1), targetDistanceM = 100))
+        assertNull(network.routeLoop(listOf(cp0, cp1), targetDistanceM = 100, seed = 1L))
     }
 
     @Test

@@ -159,7 +159,7 @@ object TrackSynthesizer {
         targetDistanceM: Int,
         durationSec: Int,
         seed: Long,
-        roadNetwork: RoadNetwork? = null,
+        routeSource: WalkRouteSource? = null,
     ): List<TrackPoint> {
         require(targetDistanceM >0) { "targetDistanceM must be positive, got $targetDistanceM" }
         require(durationSec > 0) {"durationSec must be positive, got $durationSec" }
@@ -331,8 +331,8 @@ object TrackSynthesizer {
         // When a real walkable road network is available and can host the run, follow
         // it instead of the synthetic ellipse (no chords through buildings, no hairpins).
         // A null route (no data / unreachable / lap too long) falls through to the ellipse.
-        if (roadNetwork != null) {
-            val roadRoute = roadNetwork.routeLoop(pinTargets, targetDistanceM, seed)
+        if (routeSource != null) {
+            val roadRoute = routeSource.routeLoop(pinTargets, targetDistanceM, seed)
             if (roadRoute != null) {
                 return synthesizeOnRoad(
                     frame = frame,

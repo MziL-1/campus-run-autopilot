@@ -137,7 +137,7 @@ class RoadNetwork private constructor(
     private val lat: DoubleArray,
     private val lng: DoubleArray,
     private val edges: List<Edge>,
-) {
+) : WalkRouteSource {
     internal data class Edge(val a: Int, val b: Int, val lengthM: Double)
     private data class Link(val to: Int, val lengthM: Double)
 
@@ -169,7 +169,7 @@ class RoadNetwork private constructor(
      * checkpoint, or a single lap already longer than [targetDistanceM] — so the caller
      * can fall back to the ellipse synthesizer.
      */
-    fun routeLoop(checkpoints: List<LatLng>, targetDistanceM: Int, seed: Long = 0L): RoadRoute? {
+    override fun routeLoop(checkpoints: List<LatLng>, targetDistanceM: Int, seed: Long): RoadRoute? {
         if (checkpoints.isEmpty() || edges.isEmpty() || targetDistanceM <= 0) return null
 
         // Mutable adjacency over the base nodes plus the virtual snap/checkpoint nodes.

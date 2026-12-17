@@ -24,6 +24,7 @@ import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.session.WallClock
 import dev.campusrun.core.track.RoadNetwork
+import dev.campusrun.core.track.WalkRouteSource
 import dev.campusrun.core.track.TrackPoint
 import dev.campusrun.core.track.TrackSynthesizer
 import dev.campusrun.core.telemetry.RunRefreshClient
@@ -556,7 +557,7 @@ class CoreRunStages(
      * Plan A (12-17 map review): real walkable road network for the run's checkpoints, if
      * a cached Overpass graph is available on disk; null falls back to the synthetic loop.
      */
-    private val roadNetworkLoader: (List<LatLng>) -> RoadNetwork? = { null },
+    private val roadNetworkLoader: (List<LatLng>) -> WalkRouteSource? = { null },
 ) : RunStages {
 
     private val timeSync = TimeSync(api)

@@ -48,6 +48,7 @@ import okhttp3.Connection
 import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Response
+import dev.campusrun.core.track.AmapRouteStore
 import dev.campusrun.core.track.RoadNetworkStore
 import java.io.File
 import java.net.InetAddress
@@ -252,10 +253,13 @@ class MainActivity : ComponentActivity() {
                                     // The cold-start PV claims the SAME stable device id
                                     // every other request's `DeviceId` header carries.
                                     deviceId = identity.stableId,
-                                    // Plan A (12-17 map review): route over the cached
-                                    // walkable road network when present (filesDir/roadnet).
+                                    // Plan A (12-17 map review): route over the cached real
+                                    // walking network when present (filesDir/roadnet):
+                                    // Amap walking routes first, then the OSM road graph.
                                     roadNetworkLoader = { pts ->
-                                        RoadNetworkStore(File(filesDir, "roadnet")).load(pts)
+                                        val dir = File(filesDir, "roadnet")
+                                        AmapRouteStore(dir).load(pts, apiKey = null, fetchIfMissing = false)
+                                            ?: RoadNetworkStore(dir).load(pts)
                                     },
                                 ),
                                 token = token,
