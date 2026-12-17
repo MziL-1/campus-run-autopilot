@@ -485,6 +485,30 @@ class GpsFingerprintTest {
         assertTrue(metrics.map { it.second }.distinct().size > 1, "avgPower repeats: $metrics")
     }
 
+    @Test
+    fun `accuracy degrades in short contiguous episodes instead of one constant value`() {
+        val chrono = wirePoints().sortedBy { it.gainMs }
+        assertTrue(
+            chrono.all { it.radius == 3.7900925 || it.radius == 9.935046 },
+            "official device publishes the two quantised accuracies, got " +
+                chrono.map { it.radius }.distinct(),
+        )
+        val degraded = chrono.withIndex().filter { it.value.radius == 9.935046 }.map { it.index }
+        assertTrue(degraded.isNotEmpty(), "real rrid=1393052063 degrades on 5/129 points")
+        assertTrue(
+            degraded.size <= 8,
+            "degraded share ${degraded.size}/${chrono.size} exceeds the real ~4%",
+        )
+        assertTrue(
+            degraded.none { it < 2 || it == chrono.size - 1 },
+            "start markers and the type=6 drift marker keep the nominal accuracy: $degraded",
+        )
+        val episodes = degraded.fold(0) { count, index ->
+            if (index - 1 in degraded) count else count + 1
+        }
+        assertTrue(episodes in 1..2, "expected 1-2 contiguous episodes, got $episodes at $degraded")
+    }
+
     // --- helpers ---
 
     /** One parsed official `allLocJson` point. */

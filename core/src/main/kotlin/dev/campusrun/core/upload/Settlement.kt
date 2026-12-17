@@ -349,6 +349,7 @@ private class RawRunPoint(
     val lng: Double,
     val speed: Double,
 ) {
+    var radius: Double = RADIUS_DEFAULT
     var totalDis: Double = 0.0
     var avgSpeed: Double = 0.0
     var bdS: Double = 0.0
@@ -511,6 +512,10 @@ private fun buildRunDataPoints(
         }
     }
 
+    // Accuracy episodes: the handset reports one of a few quantised accuracies and the
+    // worse readings arrive in short contiguous runs (see [applyRadiusEpisodes]).
+    applyRadiusEpisodes(chrono, flagMs)
+
     // Derived chronological fields: cumulative haversine, avgSpeed, smoothed speed,
     // heading, altitude and satellite count.
     var ema = 0.0
@@ -588,7 +593,7 @@ private fun runDataPointJson(p: RawRunPoint, flagMs: Long, startTimeMs: Long): J
         put("locType", 1)
         put("locationId", "")
         put("queueNum", queueNum)
-        put("radius", RADIUS_DEFAULT)
+        put("radius", p.radius)
         put("speed", p.speed)
         put("state", 1)
         put("stepDistance", 0.0)
@@ -1006,6 +1011,33 @@ private fun JsonObject.intContent(key: String): Int? {
 
 private const val RADIUS_DEFAULT = 3.7900925
 private const val SIGN_FIELD_COUNT = 31
+
+/**
+ * The second accuracy the real handset reports. `rrid=1393052063` publishes exactly two
+ * values across 129 points — `3.7900925` (124x) and `9.935046` (5x) — and the degraded
+ * readings land in **short contiguous episodes** (ids 57-60 plus a lone id 44): the shape
+ * of passing an obstruction, not per-point noise. One constant accuracy on every point of
+ * every run is itself a fingerprint, so the port emits 1-2 episodes of 1-4 points
+ * (~1%-6 % of the run), keyed deterministically off the run flag so the golden vectors can
+ * pin them. The `type=5` / `id=1` start markers and the trailing `type=6` drift marker
+ * stay at the nominal accuracy, as they do in the real record.
+ */
+private const val RADIUS_DEGRADED = 9.935046
+private const val RADIUS_EPISODE_SALT = 0x5EED_F00DL
+
+private fun applyRadiusEpisodes(chrono: ArrayList<RawRunPoint>, flagMs: Long) {
+    val first = 2 // skips the type=5 marker (chrono[0]) and the id=1 point (chrono[1])
+    val span = (chrono.size - 1) - first // skips the trailing type=6 marker
+    if (span < 4) return
+    val rng = Random(flagMs xor RADIUS_EPISODE_SALT)
+    val episodes = 1 + rng.nextInt(2)
+    repeat(episodes) {
+        val length = 1 + rng.nextInt(4)
+        if (length >= span) return@repeat
+        val begin = first + rng.nextInt(span - length)
+        for (i in begin until begin + length) chrono[i].radius = RADIUS_DEGRADED
+    }
+}
 
 /**
  * Display metrics derived from the run instead of upstream's fixed `calorie = 135` /
