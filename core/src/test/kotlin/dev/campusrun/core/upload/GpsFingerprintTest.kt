@@ -320,9 +320,28 @@ class GpsFingerprintTest {
             )
             previousDistanceSum += distance
             val avgSpeed = seg.getValue("avgSpeed").jsonPrimitive.double
-            val speeds = chrono.filter { it.gainMs > begin && it.gainMs <= end }.map { it.speed }
-            if (speeds.isNotEmpty()) {
-                assertEquals(speeds.average(), avgSpeed, 1e-9, "segment $index avgSpeed")
+            // Official time-weighted harmonic mean: numerator from totalTime of the
+            // end point minus the boundary point at/before segStart, denominator from
+            // dt/speed over (segStart, segEnd] with the type=6 drift marker skipped.
+            val boundary = chrono.lastOrNull { it.gainMs <= begin }
+            var previous = boundary
+            var denominator = 0.0
+            for (p in chrono) {
+                if (p.gainMs <= begin) continue
+                if (p.gainMs > end) break
+                val dt = if (previous != null) (p.gainMs - previous.gainMs) / 1000.0 else 0.0
+                previous = p
+                if (p.type == 6 || p.speed <= 0.0) continue
+                denominator += dt / p.speed
+            }
+            val endPoint = chrono.lastOrNull { it.gainMs <= end }
+            if (denominator > 0.0 && boundary != null && endPoint != null) {
+                assertEquals(
+                    (endPoint.totalTime - boundary.totalTime) / denominator,
+                    avgSpeed,
+                    1e-9,
+                    "segment $index avgSpeed",
+                )
             }
             assertEquals(
                 seg.getValue("avgStep").jsonPrimitive.int,

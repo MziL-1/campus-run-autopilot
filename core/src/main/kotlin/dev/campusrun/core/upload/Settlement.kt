@@ -762,14 +762,35 @@ private fun buildSegmentJson(
             val durationSec = (segEnd - segStart) / 1000.0
             val steps = stepsOverWindow(track, startTimeMs, segStart, segEnd)
             val avgStep = if (durationSec > 0.0) pyRound(steps * 60.0 / durationSec).toInt() else 0
-            // Real segment avgSpeed tracks the mean of the instantaneous `speed` readings
-            // of points in (startTime, endTime] (verified against 55/63 segments of
-            // rrid=1393052063 within 0.05 m/s; the outliers are GPS glitch speeds).
-            val windowSpeeds = chrono.filter {
-                val t = it.gainSec * 1000L
-                t > segStart && t <= segEnd
-            }.map { it.speed }
-            val avgSpeed = if (windowSpeeds.isNotEmpty()) windowSpeeds.average() else 0.0
+            // Real segment avgSpeed is a time-weighted harmonic mean of the instantaneous
+            // `speed` readings, not a plain average (rrid=1393052063: all 63 segments
+            // reproduce within 0.12%, the residual being 2-decimal speed rounding):
+            //   numerator   = totalTime(endPoint) - totalTime(point at/before segStart)
+            //   denominator = sum over (segStart, segEnd] of dt(p) / speed(p)
+            // The first segment's numerator is 13 s even though its timestamps span 19 s,
+            // because totalTime is clamped at 0 for the pre-start marker. type=6 (the
+            // GPS-drift end marker) contributes to the numerator but not the denominator.
+            val boundary = lastPointAtOrBefore(chrono, segStart)
+            var previous = boundary
+            var denominator = 0.0
+            for (p in chrono) {
+                val t = p.gainSec * 1000L
+                if (t <= segStart) continue
+                if (t > segEnd) break
+                val dt = if (previous != null) (p.gainSec - previous.gainSec).toDouble() else 0.0
+                previous = p
+                if (p.type == 6 || p.speed <= 0.0) continue
+                denominator += dt / p.speed
+            }
+            val endPoint = lastPointAtOrBefore(chrono, segEnd)
+            val avgSpeed = if (denominator > 0.0 && boundary != null && endPoint != null) {
+                val startSec = startTimeMs / 1000L
+                val startTotal = max(0L, boundary.gainSec - startSec)
+                val endTotal = max(0L, endPoint.gainSec - startSec)
+                (endTotal - startTotal).toDouble() / denominator
+            } else {
+                0.0
+            }
             add(
                 buildJsonObject {
                     put("avgSpeed", avgSpeed)
