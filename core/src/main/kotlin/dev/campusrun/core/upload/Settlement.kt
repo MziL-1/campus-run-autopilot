@@ -276,9 +276,10 @@ object Settlement {
         return buildJsonObject {
             put("fivePointJson", inner)
             put("freedomShowFence", false)
-            // Append rule (builder.py:217-218): only when the fence list is known — and
-            // the live school's list is empty, i.e. the upstream literal "[]".
-            if (policy.fence.isEmpty()) put("geoFencesJson", "[]")
+            // The official envelope always carries the key (rrid=1393052063 shows `"[]"` for a
+            // school with an empty fence list; upstream running/client.py:180 serializes the
+            // raw fence entities unconditionally), so it is never dropped.
+            put("geoFencesJson", policy.geoFencesJson)
             put("runAreaId", -1)
             put("useZip", false)
         }.toString()

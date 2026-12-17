@@ -214,6 +214,19 @@ class PolicyClientTest {
 
         assertEquals(1, policy.optionalPoints.size)
         assertEquals(LatLng(30.0020, 120.0020), policy.optionalPoints.single(), "lon is accepted as lng")
+
+        // The raw fence entities survive the parse: the checkpoint envelope has to re-emit
+        // them as geoFencesJson (upstream running/client.py:180, official rrid=1393052063).
+        assertTrue(policy.geoFencesJson.startsWith("[{"), policy.geoFencesJson)
+        assertTrue("\"id\":3" in policy.geoFencesJson, "fence identity preserved: ${policy.geoFencesJson}")
+        assertEquals(
+            Json.parseToJsonElement(
+                fenceDocument.jsonObject.getValue("data").jsonObject.getValue("geoFences").toString(),
+            ).jsonArray.map { it.jsonObject.getValue("name").jsonPrimitive.content },
+            Json.parseToJsonElement(policy.geoFencesJson).jsonArray
+                .map { it.jsonObject.getValue("name").jsonPrimitive.content },
+            "geoFencesJson is the server's list verbatim",
+        )
     }
 
     @Test

@@ -243,11 +243,20 @@ internal fun parseRunPolicy(policy: JsonElement, geoFence: JsonElement): RunPoli
 
 private const val SECONDS_PER_MINUTE = 60.0
 private const val BUSINESS_SUCCESS = 10000
+private const val EMPTY_GEO_FENCES = "[]"
 
 private data class FenceGeometry(
     val polygon: List<LatLng>,
     val required: List<LatLng>,
     val optional: List<LatLng>,
+    /**
+     * The server's `geoFences` array verbatim, compact-serialized. The official App re-emits
+     * it as the envelope's `geoFencesJson` (upstream `running/client.py:180`
+     * `json.dumps([f.raw for f in fences])`), so it is carried instead of being dropped after
+     * the polygon is read; a school with no fences yields `[]`, exactly as the real record
+     * `rrid=1393052063` publishes.
+     */
+    val rawJson: String = EMPTY_GEO_FENCES,
 ) {
     fun toPolicy(
         paceMinSecPerKm: Int,
@@ -270,6 +279,7 @@ private data class FenceGeometry(
         faceWindow = null,
         minDistancePerRunM = minDistancePerRunM,
         weekCountGoal = weekCountGoal,
+        geoFencesJson = rawJson,
     )
 }
 
@@ -306,6 +316,7 @@ private fun parseFence(root: JsonElement): FenceGeometry {
             polygon = polygon,
             required = passPoints.filter { it.required }.map { it.point },
             optional = passPoints.filterNot { it.required }.map { it.point },
+            rawJson = fences.toString(),
         )
     }
     return EMPTY_GEOMETRY

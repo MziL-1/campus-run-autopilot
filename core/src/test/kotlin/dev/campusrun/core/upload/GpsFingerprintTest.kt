@@ -509,6 +509,20 @@ class GpsFingerprintTest {
         assertTrue(episodes in 1..2, "expected 1-2 contiguous episodes, got $episodes at $degraded")
     }
 
+    @Test
+    fun `checkpoint envelope carries geoFencesJson even when a fence polygon exists`() {
+        val envelope = Json.parseToJsonElement(body.getValue("fivePointJson").jsonPrimitive.content).jsonObject
+        assertEquals(
+            listOf("fivePointJson", "freedomShowFence", "geoFencesJson", "runAreaId", "useZip"),
+            envelope.keys.toList(),
+            "official envelope key order of rrid=1393052063, geoFencesJson never dropped",
+        )
+        assertEquals("[]", envelope.getValue("geoFencesJson").jsonPrimitive.content)
+        assertEquals(-1, envelope.getValue("runAreaId").jsonPrimitive.content.toInt())
+        assertEquals(false, envelope.getValue("useZip").jsonPrimitive.content.toBoolean())
+        assertEquals(false, envelope.getValue("freedomShowFence").jsonPrimitive.content.toBoolean())
+    }
+
     // --- helpers ---
 
     /** One parsed official `allLocJson` point. */

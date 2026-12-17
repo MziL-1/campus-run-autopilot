@@ -146,6 +146,13 @@ data class RunPolicy(
      */
     val issuedPoints: List<IssuedPoint> = emptyList(),
     /**
+     * The fence response's `geoFences` array, compact JSON, re-emitted verbatim as the
+     * checkpoint envelope's `geoFencesJson` (official rrid=1393052063 carries `"[]"` for a
+     * school whose fence list is empty; upstream `running/client.py:180` always sends the
+     * serialized list, so the key is never omitted). `"[]"` when no fence data was read.
+     */
+    val geoFencesJson: String = "[]",
+    /**
      * The five-point response's server-issued 开跑时间 (`data.sportStartTime`, epoch ms;
      * upstream `policy/client.py:180` `self.last_checkpoint_start_time =
      * data.get("sportStartTime")` — captured and carried, neverre-derived). `null` when
