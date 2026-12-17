@@ -18,6 +18,8 @@ import dev.campusrun.core.session.SessionTimeline
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.session.WallClock
+import dev.campusrun.core.track.RoadNetwork
+import dev.campusrun.core.track.RoadNetworkStore
 import dev.campusrun.core.track.TrackSynthesizer
 import dev.campusrun.core.telemetry.RunRefreshClient
 import dev.campusrun.core.telemetry.TelemetryClient
@@ -133,6 +135,20 @@ private fun bundledParams(): ProtocolParams = ProtocolParams(
 
 /** Per-install identity root: `~/.campusrun/` (wire keys + device salt), created on demand. */
 internal fun identityDir(): File = File(System.getProperty("user.home"), ".campusrun")
+
+/**
+ * Road-network loader for the CLI (plan A): `CAMPUS_ROADNET_FILE` (an Overpass JSON file)
+ * wins, else the cache in `~/.campusrun/roadnet/`. `CAMPUS_ROADNET_FETCH=1` allows a
+ * one-shot Overpass fetch when the cache is missing; without it a missing cache simply
+ * falls back to the synthetic loop (no third-party HTTP during a normal run).
+ */
+internal fun defaultRoadNetworkLoader(checkpoints: List<LatLng>): RoadNetwork? {
+    val store = RoadNetworkStore(File(identityDir(), "roadnet"))
+    System.getenv("CAMPUS_ROADNET_FILE")?.takeIf { it.isNotBlank() }?.let { path ->
+        store.loadFile(File(path))?.let { return it }
+    }
+    return store.load(checkpoints, fetchIfMissing = System.getenv("CAMPUS_ROADNET_FETCH") == "1")
+}
 
 /** Upstream `DEFAULT_DEVICE_CONFIG` header set with a stable tool-side DeviceId. */
 internal fun deviceHeaders(): Map<String, String> = mapOf(
@@ -276,6 +292,7 @@ internal fun executeRun(
     params: ProtocolParams = productionParams(),
     telemetryBaseUrl: String = TelemetryClient.HOST_DATAPOINT,
     deviceHeaders: Map<String, String> = deviceHeaders(),
+    roadNetworkLoader: (List<LatLng>) -> RoadNetwork? = ::defaultRoadNetworkLoader,
 ): RunOutcome {
     val timeline = SessionTimeline(clock)
     val api = ApiClient(params = params, deviceHeaders = deviceHeaders)
@@ -385,6 +402,16 @@ internal fun executeRun(
         log("checkpoints:" + checkpoints.joinToString { "${it.lat},${it.lng}" })
     }
 
+    // Plan A (12-17 map review): route over the real walkable road network when a cached
+    // Overpass graph covers this campus (CAMPUS_ROADNET_FILE or ~/.campusrun/roadnet/).
+    // Local read in the normal case; CAMPUS_ROADNET_FETCH=1 lets it prefetch once — both
+    // land before the silence window opens. Missing network -> ellipse fallback.
+    val roadNetwork = runCatching { roadNetworkLoader(checkpoints) }.getOrNull()
+    log(
+        if (roadNetwork != null) "roadnet: loaded, routing over real walkable paths"
+        else "roadnet: none, using synthetic loop",
+    )
+
     // Cross-session 每日 ≤1 (spec §5.5-4 #1): the newest history record must not already
     // be today's. Read-only, and PRE-FLIGHT — it is HTTP, so it must land before the
     // silence window opens (the window carries zero requests, README:44).
@@ -431,11 +458,17 @@ internal fun executeRun(
     // Synthesis is LOCAL: it happens inside the window, exactly like the realclient's
     // offline GPS sampling (README:44 「GPS 点位由本地…离线采样」).
     val track = try {
-        TrackSynthesizer.synthesize(synthBase.copy(requiredPoints = checkpoints), distanceM, durationSec, seed)
+        TrackSynthesizer.synthesize(
+            synthBase.copy(requiredPoints = checkpoints),
+            distanceM,
+            durationSec,
+            seed,
+            roadNetwork,
+        )
     } catch (allPoints: IllegalArgumentException) {
         log("synth: all-checkpoint routing unavailable (${allPoints.message}); falling back to required-only")
         try {
-            TrackSynthesizer.synthesize(synthBase, distanceM, durationSec, seed)
+            TrackSynthesizer.synthesize(synthBase, distanceM, durationSec, seed, roadNetwork)
         } catch (requiredOnly: IllegalArgumentException) {
             // Belt and suspenders: the gate above makes the empty-geometry case
             // unreachable here — detect it STRUCTURALLY (the fence handed to synthesis

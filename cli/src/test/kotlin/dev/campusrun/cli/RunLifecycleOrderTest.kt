@@ -84,6 +84,7 @@ class RunLifecycleOrderTest {
             params = params,
             telemetryBaseUrl = telemetry.url("/").toString().trimEnd('/'),
             deviceHeaders = DEVICE_HEADERS,
+            roadNetworkLoader = { null },
         )
 
         assertTrue(outcome.uploaded, "the lifecycle must still submit: ${outcome.violations}")
@@ -173,6 +174,7 @@ clock.sleeps.contains(DURATION_SEC * 1000L),
             params = params,
             telemetryBaseUrl = telemetry.url("/").toString().trimEnd('/'),
 deviceHeaders = DEVICE_HEADERS,
+roadNetworkLoader = { null },
         )
 
         val window = outcome.timeline.window ?: error("the pipelinemust open a silence window")

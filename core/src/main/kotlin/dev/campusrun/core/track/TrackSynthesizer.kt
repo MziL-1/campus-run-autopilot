@@ -154,7 +154,13 @@ object TrackSynthesizer {
     /** Fixed-point iterations that placedwells/corners on the final scale. */
     private const val DYNAMICS_ITERATIONS = 3
 
-    fun synthesize(policy: RunPolicy, targetDistanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> {
+    fun synthesize(
+        policy: RunPolicy,
+        targetDistanceM: Int,
+        durationSec: Int,
+        seed: Long,
+        roadNetwork: RoadNetwork? = null,
+    ): List<TrackPoint> {
         require(targetDistanceM >0) { "targetDistanceM must be positive, got $targetDistanceM" }
         require(durationSec > 0) {"durationSec must be positive, got $durationSec" }
         val fence = policy.fence
@@ -320,6 +326,31 @@ object TrackSynthesizer {
             if (t == 0 || t == durationSec) 0 else rng.nextInt(2 * JITTER_LIMIT_MS + 1) - JITTER_LIMIT_MS
         }
         val rampSec = RAMP_MIN_SEC + rng.nextInt(RAMP_EXTRA_SEC + 1)
+
+        // ── Road-network route (12-17 map review) ──
+        // When a real walkable road network is available and can host the run, follow
+        // it instead of the synthetic ellipse (no chords through buildings, no hairpins).
+        // A null route (no data / unreachable / lap too long) falls through to the ellipse.
+        if (roadNetwork != null) {
+            val roadRoute = roadNetwork.routeLoop(pinTargets, targetDistanceM, seed)
+            if (roadRoute != null) {
+                return synthesizeOnRoad(
+                    frame = frame,
+                    roadRoute = roadRoute,
+                    targetDistanceM = targetDistanceM,
+                    durationSec = durationSec,
+                    seed = seed,
+                    rng = rng,
+                    speedFactors = speedFactors,
+                    cadenceWobble = cadenceWobble,
+                    skip = skip,
+                    accuracy = accuracy,
+                    jitter = jitter,
+                    rampSec = rampSec,
+                )
+            }
+        }
+
         val dwellDepth = DoubleArray(SLOT_COUNT)
         val dwellWidth = DoubleArray(SLOT_COUNT)
         for (slot in 0 until SLOT_COUNT) {
@@ -372,15 +403,40 @@ fun findMaxScale(laps: Int): Double {
         // dynamics lengthen the sampled path slightly (clustered samples stop cutting
         // corners), so bisecting on the unshaped walk could land ABOVE the target and
         // trip the validator's +30 m ceiling on an accepted 2030 m run.
+        // Dwell events per lap x pinned slot (ellipse path): arc, depth, half-width sec.
+        fun ellipseDwells(candidate: List<Vec2>): List<DwellEvent> {
+            val cumulative = cumulativeArcs(candidate)
+            val routeLaps = if (candidate.size > 1) (candidate.size - 1) / SLOT_COUNT else 0
+            val out = ArrayList<DwellEvent>()
+            for (lap in 0 until routeLaps) {
+                for (slot in 0 until SLOT_COUNT) {
+                    val index = lap * SLOT_COUNT + slot
+                    if (index >= candidate.size) break
+                    if (dwellDepth[slot] > 0.0) {
+                        out += DwellEvent(
+                            cumulative[index],
+                            dwellDepth[slot],
+                            ceil(dwellWidth[slot] / 0.4).toInt(),
+                        )
+                    }
+                }
+            }
+            return out
+        }
+        val ellipseTurnDepth: (Int) -> Double = { index ->
+            val lap = minOf(index / SLOT_COUNT, turnDepth.size - 1)
+            val slot = index % SLOT_COUNT
+            turnDepth[lap][slot]
+        }
+
         fun emittedLengthAt(scale: Double): Double {
             val candidate = routeAt(scale, laps)
             val shaped = refineDynamics(
                 route = candidate,
                 base = speedFactors,
                 rampSec = rampSec,
-                dwellDepth = dwellDepth,
-                dwellWidth = dwellWidth,
-                turnDepth = turnDepth,
+                dwells = ellipseDwells(candidate),
+                turnDepthAt = ellipseTurnDepth,
                 durationSec = durationSec,
             )
             return Geo.pathLengthM(
@@ -418,9 +474,8 @@ fun findMaxScale(laps: Int): Double {
             route = route,
             base = speedFactors,
             rampSec = rampSec,
-            dwellDepth = dwellDepth,
-            dwellWidth = dwellWidth,
-            turnDepth = turnDepth,
+            dwells = ellipseDwells(route),
+            turnDepthAt = ellipseTurnDepth,
             durationSec = durationSec,
         )
         val track = emit(frame, route, shape, skip, accuracy, jitter, cadenceWobble, durationSec)
@@ -429,6 +484,88 @@ fun findMaxScale(laps: Int): Double {
             "synthesized path length $finalLengthM m is not within 3% of $targetDistanceM m"
         }
         return track
+    }
+
+    /**
+     * Road-network branch of [synthesize] (12-17 map review): walks the real walkable
+     * route from [RoadRoute] instead of the synthetic ellipse. The route length is
+     * bisected so the *emitted* 1 Hz path lands on [targetDistanceM] (sampling cuts
+     * corners, so the polyline is slightly longer than the emitted path), then the same
+     * realism dynamics (start ramp, checkpoint dwell, corner slowdown, speed profile,
+     * cadence, accuracy, jitter, missed fixes) are applied.
+     */
+    private fun synthesizeOnRoad(
+        frame: Frame,
+        roadRoute: RoadRoute,
+        targetDistanceM: Int,
+        durationSec: Int,
+        seed: Long,
+        rng: Random,
+        speedFactors: DoubleArray,
+        cadenceWobble: DoubleArray,
+        skip: BooleanArray,
+        accuracy: DoubleArray,
+        jitter: IntArray,
+        rampSec: Int,
+    ): List<TrackPoint> {
+        // One dwell event per checkpoint arrival on every lap it is passed.
+        val dwells = ArrayList<DwellEvent>()
+        for (arc0 in roadRoute.pinArcsM) {
+            val depth = DWELL_DEPTH_MIN + rng.nextDouble() * (DWELL_DEPTH_MAX - DWELL_DEPTH_MIN)
+            val width = DWELL_WIDTH_MIN_M + rng.nextDouble() * (DWELL_WIDTH_MAX_M - DWELL_WIDTH_MIN_M)
+            val halfSec = ceil(width / 0.4).toInt()
+            var arc = arc0
+            while (arc < targetDistanceM * 1.2) {
+                dwells += DwellEvent(arc, depth, halfSec)
+                arc += roadRoute.loopLengthM
+            }
+        }
+        val turnDepthAt: (Int) -> Double = { index -> roadTurnDepth(seed, index) }
+
+        fun emitAt(routeLengthM: Double): Pair<List<Vec2>, List<TrackPoint>> {
+            val route = roadRoute.polyline(routeLengthM).map { frame.toLocal(it) }
+            val shape = refineDynamics(
+                route = route,
+                base = speedFactors,
+                rampSec = rampSec,
+                dwells = dwells,
+                turnDepthAt = turnDepthAt,
+                durationSec = durationSec,
+            )
+            return route to emit(frame, route, shape, skip, accuracy, jitter, cadenceWobble, durationSec)
+        }
+
+        fun emittedLength(routeLengthM: Double): Double {
+            val (_, track) = emitAt(routeLengthM)
+            return Geo.pathLengthM(track.map { LatLng(it.lat, it.lng) })
+        }
+
+        // Bisect the polyline length so the emitted path lands at/just above the target.
+        var lo = targetDistanceM.toDouble()
+        var hi = targetDistanceM * 1.15
+        require(emittedLength(hi) >= targetDistanceM) {
+            "road route emits only ${emittedLength(hi)} m for a $targetDistanceM m target"
+        }
+        repeat(16) {
+            val mid = (lo + hi) / 2
+            if (emittedLength(mid) < targetDistanceM) lo = mid else hi = mid
+        }
+        val (_, track) = emitAt(hi)
+        val finalLengthM = Geo.pathLengthM(track.map { LatLng(it.lat, it.lng) })
+        require(abs(finalLengthM - targetDistanceM) / targetDistanceM <= 0.03) {
+            "synthesized road path length $finalLengthM m is not within 3% of $targetDistanceM m"
+        }
+        return track
+    }
+
+    /** Deterministic turn slowdown depth for route vertex [index] (road branch). */
+    private fun roadTurnDepth(seed: Long, index: Int): Double {
+        var x = seed * 6364136223846793005L + index * 1442695040888963407L
+        x = x xor (x ushr 33)
+        x *= -49064778989728563L
+        x = x xor (x ushr 33)
+        val u = (x and 0xFFFFFFL).toDouble() / 0xFFFFFF.toDouble()
+        return TURN_DEPTH_MIN + u * (TURN_DEPTH_MAX - TURN_DEPTH_MIN)
     }
 
     /**
@@ -559,51 +696,44 @@ fun findMaxScale(laps: Int): Double {
      * shapeitself, so the arc events are re-placed for [DYNAMICS_ITERATIONS] fixed
      * point iterations — deterministic, no randomnessinvolved.
      */
+    private data class DwellEvent(val arc: Double, val depth: Double, val halfSec: Int)
+
+    private fun cumulativeArcs(route: List<Vec2>): DoubleArray {
+        val cumulative = DoubleArray(route.size)
+        for (i in 1 until route.size) cumulative[i] = cumulative[i - 1] + route[i - 1].distanceTo(route[i])
+        return cumulative
+    }
+
+    /**
+     * Shapes [base] with the realism dynamics of diagnosis §1 row 5: the start-walk ramp
+     * (time-local), a dwell at every checkpoint arrival and a milder slowdown at sharp
+     * corners (both arc-local). Arc positions depend on the shape itself, so the arc
+     * events are re-placed for [DYNAMICS_ITERATIONS] fixed point iterations —
+     * deterministic, no randomness involved.
+     *
+     * [dwells] carries the checkpoint arrivals (arc from route start, depth, half-width
+     * seconds); [turnDepthAt] returns the slowdown depth for the route vertex [index]
+     * (only consulted when the turn angle passes [TURN_ANGLE_DEG]).
+     */
     private fun refineDynamics(
         route: List<Vec2>,
         base: DoubleArray,
         rampSec: Int,
-        dwellDepth: DoubleArray,
-        dwellWidth: DoubleArray,
-        turnDepth: Array<DoubleArray>,
+        dwells: List<DwellEvent>,
+        turnDepthAt: (Int) -> Double,
         durationSec: Int,
     ): DoubleArray {
-        val cumulative = DoubleArray(route.size)
-                for (i in 1 until route.size) {
-            cumulative[i] = cumulative[i - 1] + route[i - 1].distanceTo(route[i])
-        }
+        val cumulative = cumulativeArcs(route)
         val routeLength = cumulative.last()
         require(routeLength > 0.0) { "route has zero length" }
-        val laps = if (route.size > 1) (route.size - 1) / SLOT_COUNT else 0
-
-        // One dwell event per lap x pinned slot: (pin arc, depth, half-width in seconds).
-        // Windows are placed in TIME around the pin's arrival second (see below) so
-        // samples are guaranteed to land inside the dwell - an arc-local window can fall
-        // between two 1 Hz samples and silently never fire.
-        data class DwellEvent(val arc: Double, val depth: Double, val halfSec: Int)
-        val dwells = ArrayList<DwellEvent>()
-        for (lap in 0 until laps) {
-            for (slot in 0 until SLOT_COUNT) {
-                val index = lap * SLOT_COUNT + slot
-                if (index >= route.size) break
-                if (dwellDepth[slot] > 0.0) {
-                    dwells += DwellEvent(
-                        arc = cumulative[index],
-                        depth = dwellDepth[slot],
-                        halfSec = ceil(dwellWidth[slot] / 0.4).toInt(),
-                    )
-                }
-            }
-        }
+        val activeDwells = dwells.filter { it.arc <= routeLength }
         // Corner events stay arc-local (opportunistic; the pin dwells carry the
         // checkpoint behaviour): (arc, half-width m, depth).
         val turns = ArrayList<Triple<Double, Double, Double>>()
         for (index in 1 until route.size - 1) {
-            val lap = minOf(index / SLOT_COUNT, turnDepth.size - 1)
-            val slot = index % SLOT_COUNT
-if (turnAngleDeg(route[index - 1], route[index], route[index + 1]) >= TURN_ANGLE_DEG) {
-                turns += Triple(cumulative[index], TURN_WIDTH_M, turnDepth[lap][slot])
-}
+            if (turnAngleDeg(route[index - 1], route[index], route[index + 1]) >= TURN_ANGLE_DEG) {
+                turns += Triple(cumulative[index], TURN_WIDTH_M, turnDepthAt(index))
+            }
         }
 
         var shape = base.copyOf()
@@ -616,8 +746,8 @@ if (turnAngleDeg(route[index - 1], route[index], route[index + 1]) >= TURN_ANGLE
             // Arrival second of each pin under the CURRENT shape: the sample whose arc
             // sits nearest the pin — re-placed every iteration so the dwell follows the
             // runner throughthe slowdowns it itself introduces (fixed point).
-            val arrivals = IntArray(dwells.size) { i ->
-                val target = dwells[i].arc
+            val arrivals = IntArray(activeDwells.size) { i ->
+                val target = activeDwells[i].arc
                 var best = 0
                 var bestDelta = Double.MAX_VALUE
                 for (t in 0..durationSec) {
@@ -632,11 +762,11 @@ if (turnAngleDeg(route[index - 1], route[index], route[index + 1]) >= TURN_ANGLE
             val next = DoubleArray(durationSec)
             for (t in 0 until durationSec) {
                 var factor = if (t < rampSec) RAMP_START_FACTOR + (1.0 - RAMP_START_FACTOR) * t / rampSec else 1.0
-                for (i in dwells.indices) {
+                for (i in activeDwells.indices) {
                     val dt = abs(t - arrivals[i])
-                    val halfSec = dwells[i].halfSec
+                    val halfSec = activeDwells[i].halfSec
                     if (dt <= halfSec) {
-                        factor *= 1.0 - (1.0 - dwells[i].depth) * (1.0 - dt.toDouble() / (halfSec + 1))
+                        factor *= 1.0 - (1.0 - activeDwells[i].depth) * (1.0 - dt.toDouble() / (halfSec + 1))
                     }
                 }
                 val arc = arcs[t]

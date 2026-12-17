@@ -23,6 +23,7 @@ import dev.campusrun.core.session.SessionTimeline
 import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.session.WallClock
+import dev.campusrun.core.track.RoadNetwork
 import dev.campusrun.core.track.TrackPoint
 import dev.campusrun.core.track.TrackSynthesizer
 import dev.campusrun.core.telemetry.RunRefreshClient
@@ -551,6 +552,11 @@ class CoreRunStages(
      * (telemetry KDoc: identity consistency across the session).
      */
     private val deviceId: String,
+    /**
+     * Plan A (12-17 map review): real walkable road network for the run's checkpoints, if
+     * a cached Overpass graph is available on disk; null falls back to the synthetic loop.
+     */
+    private val roadNetworkLoader: (List<LatLng>) -> RoadNetwork? = { null },
 ) : RunStages {
 
     private val timeSync = TimeSync(api)
@@ -573,8 +579,11 @@ class CoreRunStages(
     override fun fetchPolicy(token: Token, selectUnid: String): RunPolicy =
         PolicyClient(api).fetch(token, mode = 1, selectUnid = selectUnid)
 
-    override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> =
-        TrackSynthesizer.synthesize(policy, distanceM, durationSec, seed)
+    override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> {
+        val checkpoints = policy.requiredPoints + policy.optionalPoints
+        val network = roadNetworkLoader(checkpoints)
+        return TrackSynthesizer.synthesize(policy, distanceM, durationSec, seed, network)
+    }
 
     override fun upload(
         token: Token,
