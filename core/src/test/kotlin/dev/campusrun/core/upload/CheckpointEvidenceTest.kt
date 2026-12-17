@@ -119,9 +119,14 @@ assertTrue(
             fixedPointJson.length > 2,
             "fixed_point_json must not be an empty container: $fixedPointJson",
         )
-        assertEquals(Settlement.fivePointJson(policy), fixedPointJson, "one envelope, two consumers")
+        assertEquals(
+            Settlement.fivePointJson(policy, runFlagMs(handle.startTimeMs)),
+            fixedPointJson,
+            "one envelope, two consumers",
+        )
 
-        // The envelope itself: server identity preserved, geoFencesJson appended.
+        // The envelope itself: server identity preserved, geoFencesJson appended,
+        // official flag / 1-based id / 0-based position.
         val envelope = Json.parseToJsonElement(fixedPointJson).jsonObject
         assertEquals("[]", envelope.getValue("geoFencesJson").jsonPrimitive.content)
         val inner = Json.parseToJsonElement(envelope.getValue("fivePointJson").jsonPrimitive.content).jsonArray
@@ -130,8 +135,17 @@ assertTrue(
             inner.map { it.jsonObject.getValue("pointName").jsonPrimitive.content },
         )
         assertEquals(
-            listOf(1, 2, 3, 4, 5),
+            listOf(0, 1, 2, 3, 4),
             inner.map { it.jsonObject.getValue("position").jsonPrimitive.content.toInt() },
+        )
+        assertEquals(
+            listOf(1, 2, 3, 4, 5),
+            inner.map { it.jsonObject.getValue("id").jsonPrimitive.content.toInt() },
+        )
+        val flag = runFlagMs(handle.startTimeMs)
+        assertTrue(
+            inner.all { it.jsonObject.getValue("flag").jsonPrimitive.content.toLong() == flag },
+            "every fixed point carries the run flag",
         )
         assertEquals(
             listOf(1, 1, 1, 0, 0),

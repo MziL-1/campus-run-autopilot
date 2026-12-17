@@ -87,17 +87,21 @@ class CheckpointOrderTest {
         )
     }
 
-    /** Entries of `fivePointJson` ordered by the declared `position` (lat, lon, position). */
+    /**
+     * Entries of `fivePointJson` ordered by the declared `position` (lat, lon, position).
+     * Geometry is read from the system-A `glat`/`glon` pair — the coordinate system the
+     * synthesizer and the official App use.
+     */
     private fun declaredPoints(policy: RunPolicy): List<Triple<Double, Double, Int>> {
-        val envelope = Json.parseToJsonElement(Settlement.fivePointJson(policy)).jsonObject
+        val envelope = Json.parseToJsonElement(Settlement.fivePointJson(policy, flagMs = 0L)).jsonObject
         val inner = Json.parseToJsonElement(
             envelope.getValue("fivePointJson").jsonPrimitive.content,
         ).jsonArray
         return inner.map { element ->
             val point = element as JsonObject
             Triple(
-                point.getValue("lat").jsonPrimitive.content.toDouble(),
-                point.getValue("lon").jsonPrimitive.content.toDouble(),
+                point.getValue("glat").jsonPrimitive.content.toDouble(),
+                point.getValue("glon").jsonPrimitive.content.toDouble(),
                 point.getValue("position").jsonPrimitive.content.toInt(),
             )
         }.sortedBy { it.third }

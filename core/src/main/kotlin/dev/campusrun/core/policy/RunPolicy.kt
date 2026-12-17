@@ -1,9 +1,37 @@
 package dev.campusrun.core.policy
 
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 /** A WGS-84-ish point as delivered by the run API (`lat` + `lng`/`lon`). */
 data class LatLng(val lat: Double, val lng: Double)
+
+/**
+ * The server's **GCJ02 duplicate** (`glat`/`glon`, tolerating the `gLat`/`gLng`/`glng`
+ * spellings) of a checkpoint or fence point, or `null` when absent/invalid.
+ *
+ * The live platform publishes TWO parallel coordinate sets on every point: the
+ * `lat`/`lon` pair (system B) and the `glat`/`glon` pair (system A), offset by a
+ * venue-specific ~1 km in the live school. They are NOT inter-convertible with the
+ * standard GCJ02 formula (verified against real samples in
+ * `reference/out/track-investigation/`); the official App renders tracks from system A
+ * (`run_data.gLat/gLng`), so geometry that must line up with the official App —
+ * track synthesis, point-passage checks, OBS `fixed_point_json.glat/glon` — uses
+ * [gcjPair] when present, falling back to `lat`/`lon` only when no duplicate exists.
+ */
+internal fun JsonObject.gcjPair(): LatLng? {
+    val lat = doubleValue("glat") ?: doubleValue("gLat") ?: return null
+    val lng = doubleValue("glon") ?: doubleValue("gLng") ?: doubleValue("glng") ?: return null
+    if (lat == -1.0 || lng == -1.0) return null
+    if (lat !in -90.0..90.0 || lng !in -180.0..180.0) return null
+    return LatLng(lat, lng)
+}
+
+private fun JsonObject.doubleValue(key: String): Double? {
+    val primitive = this[key] as? JsonPrimitive ?: return null
+    if (primitive.isString) return null
+    return primitive.content.toDoubleOrNull()?.takeIf { it.isFinite() }
+}
 
 /**
  * One `pointsResModels` entry from the five-point issuance, kept **verbatim** so the
@@ -25,7 +53,15 @@ data class IssuedPoint(
     val lat: Double,
     val lng: Double,
     val raw: JsonObject,
-)
+) {
+    /**
+     * System-A (GCJ02 duplicate) coordinates of this checkpoint: `glat`/`glon` from
+     * [raw] when the server issued them, else the `lat`/`lng` pair. [lat]/[lng] stay
+     * the system-B values the envelope re-emits as `lat`/`lon`; the track synthesizer
+     * and validator work in system A so they line up with the official App's map.
+     */
+    val gcj: LatLng get() = raw.gcjPair() ?: LatLng(lat, lng)
+}
 
 /**
  * Server-advertised rules for one run, flattened from the 7.4.x `runModePolicy` and

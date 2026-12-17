@@ -85,22 +85,31 @@ class SettlementTest {
             "derived field complete",
         )
 
-        // fivePointJson envelope (upstream builder.py:214-219) byte-pinned.
+        // fivePointJson is the official envelope shape (not upstream's old one): outer
+        // keys in official order, points carry the run flag and 0-based position.
+        val flag = runFlagMs(handle().startTimeMs)
+        val envelope = Json.parseToJsonElement(body.getValue("fivePointJson").jsonPrimitive.content).jsonObject
         assertEquals(
-            golden.getValue("fivePointJson").jsonPrimitive.content,
-            body.getValue("fivePointJson").jsonPrimitive.content,
-            "fivePointJson envelope",
+            listOf("fivePointJson", "freedomShowFence", "geoFencesJson", "runAreaId", "useZip"),
+            envelope.keys.toList(),
         )
+        val points = Json.parseToJsonElement(envelope.getValue("fivePointJson").jsonPrimitive.content).jsonArray
+        assertEquals(2, points.size)
+        assertEquals(listOf(0, 1), points.map { it.jsonObject.getValue("position").jsonPrimitive.content.toInt() })
+        assertEquals(listOf(1, 2), points.map { it.jsonObject.getValue("id").jsonPrimitive.content.toInt() })
+        assertEquals(listOf(flag, flag), points.map { it.jsonObject.getValue("flag").jsonPrimitive.content.toLong() })
 
-        // 10 s buckets pinned against upstream time_buckets + model to_dict output.
+        // 10 s buckets use the official shared jittered windows.
         val speed = body.getValue("speedPerTenSec").jsonArray
         val steps = body.getValue("stepsPerTenSec").jsonArray
         assertEquals(golden.getValue("bucketCount").jsonPrimitive.int, speed.size)
         assertEquals(golden.getValue("bucketCount").jsonPrimitive.int, steps.size)
-        assertEquals(golden.getValue("firstSpeedBucket").jsonObject, speed.first().jsonObject)
-        assertEquals(golden.getValue("lastSpeedBucket").jsonObject, speed.last().jsonObject)
-        assertEquals(golden.getValue("firstStepBucket").jsonObject, steps.first().jsonObject)
-        assertEquals(golden.getValue("lastStepBucket").jsonObject, steps.last().jsonObject)
+        assertEquals(flag, speed.first().jsonObject.getValue("flag").jsonPrimitive.content.toLong())
+        assertEquals(0, speed.first().jsonObject.getValue("queueNum").jsonPrimitive.content.toInt())
+        assertEquals(1, speed.first().jsonObject.getValue("id").jsonPrimitive.content.toInt())
+        assertEquals(0.0, steps.first().jsonObject.getValue("maxDiff").jsonPrimitive.content.toDouble())
+        assertEquals(1000.0, steps.first().jsonObject.getValue("minDiff").jsonPrimitive.content.toDouble())
+        assertEquals(0.0, steps.first().jsonObject.getValue("avgDiff").jsonPrimitive.content.toDouble())
     }
 
     /**
@@ -166,37 +175,63 @@ class SettlementTest {
     fun `buckets advance over durationSec and sum to the totals`() {
         val body = parseBody(Settlement.buildRequest(policy(), track(), handle(), params()))
         val startTime = body.getValue("startTime").jsonPrimitive.long
-        val stopTime = body.getValue("stopTime").jsonPrimitive.long
+        val flag = body.getValue("startTime").jsonPrimitive.long - 2710L
 
         val speed = body.getValue("speedPerTenSec").jsonArray
         val steps = body.getValue("stepsPerTenSec").jsonArray
-        assertEquals(startTime, speed.first().jsonObject.beginTime())
-        assertEquals(stopTime, speed.last().jsonObject.endTime())
-        for (i in 1 until speed.size) {
-            assertEquals(
-                speed[i - 1].jsonObject.endTime(),
-                speed[i].jsonObject.beginTime(),
-                "speed buckets must be contiguous",
-            )
-            assertEquals(
-                steps[i - 1].jsonObject.endTime(),
-                steps[i].jsonObject.beginTime(),
-                "step buckets must be contiguous",
-            )
+        assertEquals(flag + 2069L, speed.first().jsonObject.beginTime(), "official window anchor = flag+2069")
+        assertEquals(speed.size, steps.size)
+        for (i in speed.indices) {
+            val speedBucket = speed[i].jsonObject
+            val stepBucket = steps[i].jsonObject
+            assertEquals(speedBucket.beginTime(), stepBucket.beginTime(), "shared window series")
+            assertEquals(speedBucket.endTime(), stepBucket.endTime(), "shared window series")
+            assertEquals(i + 1, speedBucket.getValue("id").jsonPrimitive.content.toInt())
+            assertEquals(i, speedBucket.getValue("queueNum").jsonPrimitive.content.toInt())
+            assertEquals(flag, speedBucket.getValue("flag").jsonPrimitive.content.toLong())
+            assertEquals(i + 1, stepBucket.getValue("id").jsonPrimitive.content.toInt())
+            assertEquals(i, stepBucket.getValue("queueNum").jsonPrimitive.content.toInt())
+            if (i > 0) {
+                assertEquals(
+                    speed[i - 1].jsonObject.endTime(),
+                    speedBucket.beginTime(),
+                    "speed/step buckets must be contiguous",
+                )
+            }
         }
 
-        // Telescoping upstream time_buckets arithmetic: sums hit the run totals exactly.
+        // Telescoping official arithmetic: step and speed bucket sums match the run.
         val totalSteps = body.getValue("totalSteps").jsonPrimitive.int
-        val totalDis = body.getValue("totalDis").jsonPrimitive.int
         assertEquals(
             totalSteps.toLong(),
             steps.fold(0L) { acc, e -> acc + e.jsonObject.getValue("stepsNum").jsonPrimitive.long },
             "bucket step counts must sum to totalSteps",
         )
+        // allLocJson is the official 27-field 5 s point list, ordered by id.
+        val loc = Json.parseToJsonElement(body.getValue("allLocJson").jsonPrimitive.content).jsonArray
+        val lastRunDataDis = loc.maxBy { it.jsonObject.getValue("totalTime").jsonPrimitive.content.toInt() }
+            .jsonObject.getValue("totalDis").jsonPrimitive.content.toDouble()
         val bucketDistance = speed.fold(0.0) { acc, e ->
             acc + e.jsonObject.getValue("distance").jsonPrimitive.content.toDouble()
         }
-        assertEquals(totalDis.toDouble(), bucketDistance, 0.01, "bucket distances must sum to totalDis")
+        assertEquals(lastRunDataDis, bucketDistance, 1e-6, "bucket distances must sum to run_data totalDis")
+        assertEquals(loc.size, loc.map { it.jsonObject.getValue("id").jsonPrimitive.content.toInt() }.maxOrNull())
+        assertEquals(listOf(1, 2), loc.take(2).map { it.jsonObject.getValue("id").jsonPrimitive.content.toInt() })
+        assertEquals(listOf(0, 5), loc.take(2).map { it.jsonObject.getValue("type").jsonPrimitive.content.toInt() })
+        assertEquals(27, loc.first().jsonObject.size)
+        assertEquals(
+            listOf(
+                "avgSpeed", "bdA", "bdD", "bdG", "bdS", "coorType", "count", "dtr", "flag",
+                "gLat", "gLng", "gainTime", "id", "lat", "lng", "locType", "locationId",
+                "queueNum", "radius", "speed", "state", "stepDistance", "totalDis",
+                "totalTime", "type", "validDis", "validTime",
+            ),
+            loc.first().jsonObject.keys.toList(),
+        )
+        assertEquals(1, loc.first().jsonObject.getValue("state").jsonPrimitive.content.toInt())
+        assertEquals(-1.0, loc.first().jsonObject.getValue("lat").jsonPrimitive.content.toDouble())
+        assertEquals("gcj02", loc.first().jsonObject.getValue("coorType").jsonPrimitive.content)
+        assertEquals(6, loc.last().jsonObject.getValue("type").jsonPrimitive.content.toInt())
     }
 
     @Test
@@ -230,9 +265,16 @@ class SettlementTest {
      * numbering, and it must carry the `geoFencesJson` append of builder.py:217-218.
      */
     @Test
-    fun `fivePointJson re-emits the issued five-point entries verbatim`() {
-        val envelope = Json.parseToJsonElement(Settlement.fivePointJson(issuedPolicy())).jsonObject
+    fun `fivePointJson uses the official envelope and alphabetical point fields`() {
+        val flag = 1_750_123_453_290L
+        val envelope = Json.parseToJsonElement(Settlement.fivePointJson(issuedPolicy(), flag)).jsonObject
 
+        assertEquals(
+            listOf("fivePointJson", "freedomShowFence", "geoFencesJson", "runAreaId", "useZip"),
+            envelope.keys.toList(),
+            "official outer key order",
+        )
+        assertEquals("false", envelope.getValue("freedomShowFence").jsonPrimitive.content)
         assertEquals("false", envelope.getValue("useZip").jsonPrimitive.content)
         assertEquals(-1, envelope.getValue("runAreaId").jsonPrimitive.content.toInt())
         assertEquals(
@@ -244,23 +286,29 @@ class SettlementTest {
         val inner = Json.parseToJsonElement(envelope.getValue("fivePointJson").jsonPrimitive.content).jsonArray
         assertEquals(2, inner.size)
         val required = inner[0].jsonObject
-        // Upstream FivePoint.to_dict order: the raw subset first, then the six fields.
         assertEquals(
-            listOf("id", "flag", "state", "glat", "glon", "lat", "lon", "isFixed", "isPass", "pointName", "position"),
+            listOf("flag", "glat", "glon", "id", "isFixed", "isPass", "lat", "lon", "pointName", "position", "state"),
             required.keys.toList(),
+            "official alphabetical 11-field point layout",
         )
+        assertEquals(flag, required.getValue("flag").jsonPrimitive.content.toLong())
         assertEquals("点位一", required.getValue("pointName").jsonPrimitive.content)
-        assertEquals(1, required.getValue("position").jsonPrimitive.content.toInt())
+        assertEquals(0, required.getValue("position").jsonPrimitive.content.toInt(), "position is 0-based")
+        assertEquals(1, required.getValue("id").jsonPrimitive.content.toInt(), "id is 1-based sequence")
         assertEquals(1, required.getValue("isFixed").jsonPrimitive.content.toInt())
-        assertEquals(70201, required.getValue("id").jsonPrimitive.content.toInt())
+        assertEquals(0, required.getValue("state").jsonPrimitive.content.toInt())
         assertEquals(34.7546, required.getValue("lat").jsonPrimitive.content.toDouble(), 0.0)
         assertEquals(113.6208, required.getValue("lon").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals(34.75462, required.getValue("glat").jsonPrimitive.content.toDouble(), 1e-9)
+        assertEquals(113.62082, required.getValue("glon").jsonPrimitive.content.toDouble(), 1e-9)
         assertEquals("true", required.getValue("isPass").jsonPrimitive.content)
         assertEquals(
             0,
             inner[1].jsonObject.getValue("isFixed").jsonPrimitive.content.toInt(),
             "an optional issued entry keeps isFixed=0",
         )
+        assertEquals(2, inner[1].jsonObject.getValue("id").jsonPrimitive.content.toInt())
+        assertEquals(1, inner[1].jsonObject.getValue("position").jsonPrimitive.content.toInt())
     }
 
     // --- fixtures reconstructed from the golden `inputs` block (single source of truth) ---

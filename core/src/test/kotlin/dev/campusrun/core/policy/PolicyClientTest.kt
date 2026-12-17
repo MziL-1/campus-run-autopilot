@@ -321,9 +321,38 @@ class PolicyClientTest {
         assertEquals(0, first.getValue("state").jsonPrimitive.content.toInt())
         assertTrue(first.containsKey("glat"), "glat must be kept: $first")
         assertTrue(first.containsKey("glon"), "glon must be kept: $first")
+        // IssuedPoint keeps system B in lat/lng and exposes system A via gcj; the policy
+        // geometry lists carry system A so synthesis/validation line up with the App map.
         assertEquals(34.7546, policy.issuedPoints.first().lat, 0.0)
         assertEquals(113.6208, policy.issuedPoints.first().lng, 0.0)
+        assertEquals(LatLng(34.75462, 113.62082), policy.issuedPoints.first().gcj)
+        assertEquals(
+            listOf(
+                LatLng(34.75462, 113.62082),
+                LatLng(34.75497, 113.62082),
+                LatLng(34.75532, 113.62082),
+            ),
+            policy.requiredPoints,
+            "requiredPoints use system A (glat/glon) when the server sends it",
+        )
+        assertEquals(
+            listOf(LatLng(34.75462, 113.62122), LatLng(34.75497, 113.62122)),
+            policy.optionalPoints,
+            "optionalPoints use system A (glat/glon) when the server sends it",
+        )
         assertTrue(policy.runUuid.isNotBlank(), "fetch must mint the run-scoped uuid")
+    }
+
+    @Test
+    fun `gcjPair tolerates the gLat gLng glng spellings and rejects sentinels`() {
+        fun obj(json: String): JsonObject = Json.parseToJsonElement(json).jsonObject
+
+        assertEquals(LatLng(34.7, 113.6), obj("""{"glat":34.7,"glon":113.6}""").gcjPair())
+        assertEquals(LatLng(34.7, 113.6), obj("""{"gLat":34.7,"gLng":113.6}""").gcjPair())
+        assertEquals(LatLng(34.7, 113.6), obj("""{"gLat":34.7,"glng":113.6}""").gcjPair())
+        assertNull(obj("""{"lat":34.7,"lng":113.6}""").gcjPair())
+        assertNull(obj("""{"glat":-1.0,"glon":113.6}""").gcjPair(), "sentinel -1 is not a coordinate")
+        assertNull(obj("""{"glat":"34.7","glon":113.6}""").gcjPair(), "strings are not numeric coords")
     }
 
     @Test

@@ -16,15 +16,18 @@ import kotlinx.serialization.json.long
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import kotlin.math.abs
 
 /**
- * Review Focus #5 (plan risk 5: 提交时序异常): the settlement body must carry the run as
- * a **durationSec-paced timeline**, not one instantaneous dump. The assertions walk the
- * two 10 s bucket arrays (`speedPerTenSec` / `stepsPerTenSec`, Task 8's upstream
- * `time_buckets`) plus the 1 Hz `allLocJson` timeline and require progress to advance
- * bucket-by-bucket across the whole duration: contiguous windows anchored at
- * `startTime`, positive distance/steps in *every* window, strictly growing cumulative
- * totals, and the final window ending exactly at `stopTime = startTime + durationSec·1000`.
+ * Submission timeline tests: the settlement body must carry the run as a timed sequence
+ * of official OBS-shaped artefacts (captured from rrid=1393052063), never an instantaneous
+ * dump:
+ *
+ * - `speedPerTenSec` / `stepsPerTenSec`: shared contiguous 10 s windows anchored at
+ *   `flag+2069` with ±15 ms jitter, official `id`/`queueNum`/`flag` fields, positive
+ *   progress in every window, and totals telescoping to the run.
+ * - `allLocJson`: the official 27-field 5 s point list ordered by `id`, spanning
+ *   `startTime-13s` (type 5) through `startTime+duration` (type 6).
  */
 class PacingTest {
 
@@ -32,6 +35,7 @@ class PacingTest {
     private val durationSec = 600
     private val speedMps = 3.5
     private val stepRatePerMin = 156.0
+    private val flagMs = startMs - 2710L
 
     /** Straight eastbound line at lat 30: 3.5 m per 1 Hz sample (~2100 m total). */
     private val track: List<TrackPoint> = (0..durationSec).map { t ->
@@ -62,27 +66,33 @@ class PacingTest {
         val totalSteps = body.getValue("totalSteps").jsonPrimitive.int
         assertEquals(durationSec, body.getValue("totalTime").jsonPrimitive.int)
 
-        // --- speed buckets: one 10 s window per durationSec/10, anchored at startTime ---
+        // --- speed buckets: one unofficial 10 s window per durationSec/10 ---
         val speedBuckets = body.getValue("speedPerTenSec").jsonArray
         assertEquals(durationSec / 10, speedBuckets.size, "bucket count must follow durationSec")
 
         var cumulativeDistance = 0.0
         speedBuckets.forEachIndexed { index, element ->
             val bucket = element.jsonObject
-            assertEquals(startMs + index * 10_000L, bucket.getValue("beginTime").jsonPrimitive.long)
-            assertEquals(startMs + (index + 1) * 10_000L, bucket.getValue("endTime").jsonPrimitive.long)
-            assertEquals(index + 1, bucket.getValue("queueNum").jsonPrimitive.int)
+            val begin = bucket.getValue("beginTime").jsonPrimitive.long
+            val end = bucket.getValue("endTime").jsonPrimitive.long
+            val expectedBegin = flagMs + 2069L + index * 10_000L
+            val expectedEnd = flagMs + 2069L + (index + 1) * 10_000L
+            assertTrue(abs(begin - expectedBegin) <= 15L, "bucket $index begin jitter: $begin")
+            assertTrue(abs(end - expectedEnd) <= 15L, "bucket $index end jitter: $end")
+            if (index > 0) {
+                assertEquals(speedBuckets[index - 1].jsonObject.getValue("endTime").jsonPrimitive.long, begin)
+            }
+            assertEquals(index + 1, bucket.getValue("id").jsonPrimitive.int)
+            assertEquals(index, bucket.getValue("queueNum").jsonPrimitive.int)
+            assertEquals(flagMs, bucket.getValue("flag").jsonPrimitive.long)
             val distance = bucket.getValue("distance").jsonPrimitive.double
             assertTrue(distance > 0.0, "bucket $index carries no progress — submission is not paced")
             cumulativeDistance += distance
         }
-        // Last window closes exactly at stopTime — the timeline, not an instant.
-        assertEquals(handle.stopTimeMs, speedBuckets.last().jsonObject.getValue("endTime").jsonPrimitive.long)
         assertTrue(
-            cumulativeDistance > 0.9 * totalDis && cumulativeDistance <= totalDis + 1.0,
+            cumulativeDistance > 0.95 * totalDis && cumulativeDistance <= totalDis + 1.0,
             "bucketed distance $cumulativeDistance must telescope to totalDis $totalDis",
         )
-        // Not instantaneous: no single 10 s slice may hold the whole run.
         val firstBucketDistance = speedBuckets.first().jsonObject.getValue("distance").jsonPrimitive.double
         assertTrue(firstBucketDistance < totalDis / 10.0, "front bucket holds the entire distance")
 
@@ -92,22 +102,35 @@ class PacingTest {
         var cumulativeSteps = 0L
         stepBuckets.forEachIndexed { index, element ->
             val bucket = element.jsonObject
-            assertEquals(startMs + index * 10_000L, bucket.getValue("beginTime").jsonPrimitive.long)
+            assertEquals(
+                speedBuckets[index].jsonObject.getValue("beginTime").jsonPrimitive.long,
+                bucket.getValue("beginTime").jsonPrimitive.long,
+            )
+            assertEquals(
+                speedBuckets[index].jsonObject.getValue("endTime").jsonPrimitive.long,
+                bucket.getValue("endTime").jsonPrimitive.long,
+            )
+            assertEquals(index + 1, bucket.getValue("id").jsonPrimitive.int)
+            assertEquals(index, bucket.getValue("queueNum").jsonPrimitive.int)
+            assertEquals(flagMs, bucket.getValue("flag").jsonPrimitive.long)
             val steps = bucket.getValue("stepsNum").jsonPrimitive.long
             assertTrue(steps > 0, "step bucket $index carries no cadence")
             cumulativeSteps += steps
         }
         assertEquals(totalSteps.toLong(), cumulativeSteps, "step buckets must telescope to totalSteps")
 
-        // --- allLocJson: the 1 Hz timeline itself spans durationSec ---
+        // --- allLocJson: the official 27-field 5 s timeline ---
         val samples = Json.parseToJsonElement(body.getValue("allLocJson").jsonPrimitive.content).jsonArray
-        assertEquals(durationSec + 1, samples.size)
-        val times = samples.map { it.jsonObject.getValue("time").jsonPrimitive.long }
-        assertEquals(startMs, times.first())
-        assertEquals(handle.stopTimeMs, times.last())
-        times.zipWithNext().forEach { (previous, next) ->
-            assertEquals(1000L, next - previous, "allLocJson samples must advance 1 s at a time")
-        }
+        val expectedRegular = ((durationSec - 3) / 5) + 1
+        assertEquals(expectedRegular + 3, samples.size, "type5 + type0 + 5 s regular points + type6")
+        assertEquals((1..samples.size).toList(), samples.map { it.jsonObject.getValue("id").jsonPrimitive.int })
+        assertEquals(listOf(0, 5), samples.take(2).map { it.jsonObject.getValue("type").jsonPrimitive.int })
+        assertEquals(6, samples.last().jsonObject.getValue("type").jsonPrimitive.int)
+        assertEquals(0, samples[0].jsonObject.getValue("totalTime").jsonPrimitive.int)
+        assertEquals(0, samples[1].jsonObject.getValue("totalTime").jsonPrimitive.int)
+        assertEquals(3, samples[2].jsonObject.getValue("totalTime").jsonPrimitive.int)
+        assertEquals(durationSec, samples.last().jsonObject.getValue("totalTime").jsonPrimitive.int)
+        assertTrue(samples.all { it.jsonObject.size == 27 })
     }
 
     private fun policy(): RunPolicy = RunPolicy(

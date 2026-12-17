@@ -6,6 +6,7 @@ import dev.campusrun.core.policy.RunPolicy
 import dev.campusrun.core.track.Geo
 import dev.campusrun.core.track.TrackSynthesizer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.int
@@ -16,20 +17,22 @@ import kotlinx.serialization.json.long
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
+import java.text.SimpleDateFormat
+import java.util.Locale
 import kotlin.math.abs
 
 /**
- * Wire-level GPS/motion fingerprints of a synthesized run (retro-anomaly diagnosis §1
- * rows 1,2, 7, 8): what `allLocJson` / `speedPerTenSec` / `stepsPerTenSec` — and the
- * OBS `run_data` / `speed_json` / `step_freq_json` copies of the same functions —
- * actually publish. Every property is seeded (seed 42) and asserted with exact bounds,
- * never a flaky range.
+ * Wire-level GPS/motion fingerprints of a synthesized run, asserted against the official
+ * App's OBS structure captured from rrid=1393052063 (see `reference/out/track-investigation/`):
  *
- * The central invariant is rows 7/8: **single source of truth** — the 10 s buckets must
- * summarize the SAME per-point data `allLocJson` carries (upstream `consistency.py
- * time_buckets` window semantics, fed by realistic points), so the old contradiction
- * (constant 26.71 m buckets vs ±12 % run_data speeds) can no longer be cross-checked
- * out of existence.
+ * - `allLocJson` is a list of 27-field alphabetical points, ordered by `id`, sampled every
+ *   5 s around `startTime` with the `type=5` / `type=0` / `type=2` / `type=6` markers.
+ * - `speedPerTenSec` / `stepsPerTenSec` are contiguous 10 s windows shared between the two
+ *   arrays, anchored at `flag+2069`, with the official `id` / `queueNum` / `flag` fields.
+ * - bucket distances telescope to the last run_data point's `totalDis`, and step buckets
+ *   telescope to `totalSteps`.
+ *
+ * Every property is seeded (seed 42) and asserted with exact bounds, never a flaky range.
  */
 class GpsFingerprintTest {
 
@@ -55,6 +58,7 @@ class GpsFingerprintTest {
     )
 
     private val startMs = 1_750_123_456_000L
+    private val flagMs = runFlagMs(startMs)
 
     private val track by lazy {
         TrackSynthesizer.synthesize(policy, targetDistanceM = 2000, durationSec = 900, seed = 42L)
@@ -64,15 +68,15 @@ class GpsFingerprintTest {
         val handle = UploadHandle(
             uid = "90001",
             unid = "55001",
-            uuid ="0b9c2f8e-4b6a-4f1e-9d2c-7a5e3f1b8c4d",
+            uuid = "0b9c2f8e-4b6a-4f1e-9d2c-7a5e3f1b8c4d",
             startTimeMs = startMs,
             stopTimeMs = startMs + 900_000L,
         )
         val params = ProtocolParams(
-            aesKey = ByteArray(16){ 1 },
+            aesKey = ByteArray(16) { 1 },
             kdfSalt = ByteArray(40) { 2 },
             rsaPublicKey = "",
-            endpointBase ="https://offline.invalid",
+            endpointBase = "https://offline.invalid",
             signSalt = "2slhe02lsfiwowlcixisla_sls-_slaor",
             versionTag = 1,
         )
@@ -81,133 +85,325 @@ class GpsFingerprintTest {
         ).jsonObject
     }
 
-    // --- diagnosis row 2: jittered, occasionally lossy timeline ---
+    // --- allLocJson: official 27-field 5 s point timeline ---
 
     @Test
-    fun `allLocJson times jitter around the 1 Hz grid with exact anchors`() {
+    fun `allLocJson is the official 27-field 5 s point list ordered by id`() {
         val points = wirePoints()
-        val times = points.map { it.timeMs }
-
-        assertEquals(startMs, times.first(), "first sample must anchor the run start")
-        assertEquals(startMs + 900_000L, times.last(), "last sample must anchor the stop time")
-        val deltas = times.zipWithNext { a, b ->
-            assertTrue(b > a, "allLocJson times must strictly increase: $a -> $b")
-            b - a
+        val expectedKeys = listOf(
+            "avgSpeed", "bdA", "bdD", "bdG", "bdS", "coorType", "count", "dtr", "flag",
+            "gLat", "gLng", "gainTime", "id", "lat", "lng", "locType", "locationId",
+            "queueNum", "radius", "speed", "state", "stepDistance", "totalDis", "totalTime",
+            "type", "validDis", "validTime",
+        )
+        points.forEach {
+            assertEquals(expectedKeys, it.raw.keys.toList(), "official alphabetical 27-field layout")
+            assertEquals(flagMs, it.flag, "every point shares the run flag")
+            assertEquals(1, it.state)
+            assertEquals(1, it.locType)
+            assertEquals("gcj02", it.coorType)
+            assertEquals(1, it.bdG)
+            assertEquals(0.0, it.dtr, 0.0)
+            assertEquals(0.0, it.stepDistance, 0.0)
+            assertEquals("", it.locationId)
+            assertEquals(-1.0, it.lat, 0.0)
+            assertEquals(-1.0, it.lng, 0.0)
+            assertTrue(it.radius == 3.7900925 || it.radius == 9.935046, "official radius ${it.radius}")
+            assertTrue(it.count in 46..82, "satellite count outside 46..82: ${it.count}")
+            assertTrue(it.bdA in 80.0..110.0, "altitude outside plausible band: ${it.bdA}")
+            assertTrue(it.gLat in 34.699..34.707 && it.gLng in 113.699..113.708, "gLat/gLng off-track")
+            assertTrue(Regex("""\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}""").matches(it.gainTime), it.gainTime)
         }
-        assertTrue(
-            deltas.any { it != 1000L },
-            "an exact integer-second grid is the machine fingerprint — every delta was 1000 ms",
+
+        assertEquals((1..points.size).toList(), points.map { it.id }, "ids are the array order 1..N")
+        assertEquals(listOf(0, 5), points.take(2).map { it.type }, "id1=type0, id2=type5")
+        assertEquals(6, points.last().type, "last point is the type=6 marker")
+        val regular = points.drop(2).dropLast(1)
+        assertEquals(180, regular.size, "900 s at 5 s sampling = 180 regular points")
+        assertTrue(regular.all { it.type == 0 || it.type == 2 }, "only checkpoint hits may be type 2")
+
+        // totalTime starts at 0 for both start markers, then +3 +5k, last = duration.
+        assertEquals(0, points[0].totalTime)
+        assertEquals(0, points[1].totalTime)
+        assertEquals(3, points[2].totalTime)
+        for (i in 3 until points.size - 1) {
+            assertEquals(5, points[i].totalTime - points[i - 1].totalTime, "5 s sampling cadence")
+        }
+        assertEquals(900, points.last().totalTime)
+        points.forEach {
+            assertEquals(it.totalTime, it.validTime)
+            assertEquals(it.totalDis, it.validDis, 1e-9)
+            assertEquals(if (it.totalTime < 5) 0 else (it.totalTime - 5) / 10, it.queueNum, "queueNum rule")
+            assertTrue(it.speed >= 0.0 && it.speed < 40.0, "speed out of band: ${it.speed}")
+            assertTrue(it.bdS >= 0.0 && it.bdS <= 8.0, "smoothed speed out of band: ${it.bdS}")
+        }
+        // Official GPS glitch sentinels: 34.01 at the start marker, 0 on type 5, 14.72
+        // on the first regular sample, 14.67 on the final drift marker.
+        assertEquals(34.01, points[0].speed, 0.0)
+        assertEquals(0.0, points[1].speed, 0.0)
+        assertEquals(14.72, points[2].speed, 0.0)
+        assertEquals(14.67, points.last().speed, 0.0)
+        val lastRegular = points[points.size - 2]
+        val finalDrift = Geo.distanceM(
+            LatLng(lastRegular.gLat, lastRegular.gLng),
+            LatLng(points.last().gLat, points.last().gLng),
         )
-        assertTrue(
-            // Envelope alignment: up to THREE consecutive missed seconds (4 s elapsed
-            // gap) + ±300 ms jitter at BOTH ends ⇒ Δ ≤ 4600 ms. TrackRealismTest pins
-            // the same 3-miss tail on the elapsedSec grid (gap ≤ 4). The generator has
-            // no hard miss cap (i.i.d. p=0.02); this bounds its practical tail, and no
-            // seeded test produces a longer run.
-            deltas.all { it in 400L..4600L },
-            "sample spacing must stay inside the 1 Hz envelope (up to three consecutive " +
-                "missed seconds), got ${deltas.filter { it !in 400L..4600L }}",
-        )
+        assertTrue(finalDrift in 3.0..8.0, "final marker drift should resemble ~5.6 m, got $finalDrift")
+        assertEquals(lastRegular.totalDis, points.last().totalDis, 0.0, "type 6 does not add distance")
+        assertTrue(points.last().avgSpeed > 0.0, "type 6 avgSpeed reflects the drift")
     }
 
-    // --- diagnosis rows 1 + 3: drifting accuracy, isValid policy ---
-
     @Test
-    fun `run_data carries drifting accuracy and only valid points`() {
+    fun `run_data carries realistic motion fingerprints`() {
         val points = wirePoints()
-
-        points.forEach {
-            assertTrue(it.accuracy in 4.0..18.0, "wire accuracy out of the 4-18 m band: ${it.accuracy}")
+        assertTrue(points.map { it.count }.distinct().size >= 10, "satellite count must vary")
+        assertTrue(points.map { it.bdA }.distinct().size >= 10, "altitude must vary")
+        // Heading sweeps a real loop, not a constant.
+        assertTrue(points.map { it.bdD }.distinct().size >= 10, "bearing must vary")
+        // Cumulative distance is monotonic along the chronological path (type5 first,
+        // then the start-point type0, then the 5 s samples, then type6).
+        val chrono = points.sortedBy { it.gainMs }
+        for (i in 1 until chrono.size) {
+            assertTrue(chrono[i].totalDis >= chrono[i - 1].totalDis, "totalDis must not decrease")
         }
-        assertTrue(
-            points.map { it.accuracy }.distinct().size > 50,
-            "wire accuracy must differ between points, got ${points.map { it.accuracy }.distinct().size} distinct",
-        )
-        // Deliberate policy (documented in Settlement.allLocJson): point-level isValid
-                // stays true — a server-side invalid-point drop could skip a pinned checkpoint
-        // (type 9), so realism is carried by accuracy drift instead.
-        assertTrue(points.all { it.isValid }, "isValid must stay true on every point")
+        assertTrue(chrono.last().totalDis > 1500.0, "run_data must span the run distance")
+        // avgSpeed is the haversine delta over the time delta, rounded to 2 decimals.
+        for (i in 1 until chrono.size) {
+            val a = chrono[i - 1]
+            val b = chrono[i]
+            val dt = (b.gainMs - a.gainMs) / 1000.0
+            val dist = Geo.distanceM(LatLng(a.gLat, a.gLng), LatLng(b.gLat, b.gLng))
+            assertEquals(Math.round(dist / dt * 100.0) / 100.0, b.avgSpeed, 0.011, "avgSpeed at id=${b.id}")
+        }
     }
 
     // --- diagnosis row 7: buckets are derived from the run_data points ---
 
     @Test
-    fun `speed buckets match the run_data points they summarize`() {
+    fun `speed buckets match the official cumulative-distance rule`() {
         val points = wirePoints()
+        // Chronological order: type5 first, then type0, then ids 3..N.
+        val chrono = listOf(points[1]) + points[0] + points.drop(2).dropLast(1) + points.last()
+        val chronoMs = chrono.map { it.gainMs }
         val bucketArray = body.getValue("speedPerTenSec").jsonArray
-        val totalDis = body.getValue("totalDis").jsonPrimitive.int
-
+        assertEquals(90, bucketArray.size, "floor(900/10) = 90 windows")
+        var previousCumulative = 0.0
+        val distances = ArrayList<Double>()
         bucketArray.forEachIndexed { index, element ->
             val bucket = element.jsonObject
+            assertEquals(index + 1, bucket.getValue("id").jsonPrimitive.int)
+            assertEquals(index, bucket.getValue("queueNum").jsonPrimitive.int)
+            assertEquals(flagMs, bucket.getValue("flag").jsonPrimitive.long)
+            assertEquals(0, bucket.getValue("state").jsonPrimitive.int)
             val begin = bucket.getValue("beginTime").jsonPrimitive.long
             val end = bucket.getValue("endTime").jsonPrimitive.long
+            if (index == 0) {
+                assertEquals(flagMs + 2069L, begin, "first window opens at flag+2069")
+            } else {
+                assertEquals(bucketArray[index - 1].jsonObject.getValue("endTime").jsonPrimitive.long, begin)
+            }
+            // Deterministic ±15 ms jitter around the 10 s grid.
+            val expectedBoundary = flagMs + 2069L + (index + 1) * 10_000L
+            assertTrue(abs(end - expectedBoundary) <= 15L, "window end jitter out of ±15 ms: $end")
+            // Official rule: cumulative totalDis of the last point with gainTime <= endTime.
+            var cumulative = 0.0
+            for (i in chrono.indices) if (chronoMs[i] <= end) cumulative = chrono[i].totalDis
             val reported = bucket.getValue("distance").jsonPrimitive.double
-            val recomputed = distanceIn(points, begin, end)
-            assertTrue(
-                abs(recomputed - reported) <= 0.05,
-"bucket $index reports $reported m but run_data moves $recomputed m in " +
-                    "[$begin, $end) — buckets and points must share one source of truth",
-            )
+            assertEquals(cumulative - previousCumulative, reported, 1e-9, "bucket $index distance rule")
+            previousCumulative = cumulative
+            distances += reported
         }
-
-        val distances = bucketArray.map { it.jsonObject.getValue("distance").jsonPrimitive.double }
+        assertEquals(chrono.last().totalDis, previousCumulative, 1e-9)
+        assertEquals(chrono.last().totalDis, distances.sum(), 1e-6)
+        val settlementTotalDis = body.getValue("totalDis").jsonPrimitive.int
         assertTrue(
-            distances.max() - distances.min() >0.5,
-            "bucket distances must reflect the varying per-point speeds, spread was only " +
-"${distances.max() - distances.min()} m (constant buckets = row 7 fingerprint)",
+            abs(chrono.last().totalDis - settlementTotalDis) <= settlementTotalDis * 0.02,
+            "wire cumulative distance must line up with the settlement totalDis " +
+                "(${chrono.last().totalDis} vs $settlementTotalDis)",
         )
-        assertEquals(
-            totalDis.toDouble(),
-            distances.sum(),
-            0.01,
-            "bucket distances must still telescope to totalDis (T8)",
+        assertTrue(
+            distances.max() - distances.min() > 0.5,
+            "bucket distances must reflect the varying per-point speeds, spread was only " +
+                "${distances.max() - distances.min()} m",
         )
     }
 
-    // --- diagnosis row 8: per-cadence step accumulation, non-zero diffs ---
+    // --- diagnosis row 8: per-cadence step accumulation ---
 
     @Test
-    fun `step buckets accumulate per-point cadence with non-zero diffs`() {
+    fun `step buckets share the speed windows and follow the official constants`() {
+        val speedArray = body.getValue("speedPerTenSec").jsonArray
         val bucketArray = body.getValue("stepsPerTenSec").jsonArray
         val totalSteps = body.getValue("totalSteps").jsonPrimitive.int
+        assertEquals(speedArray.size, bucketArray.size)
 
-        // stepsNum follows the per-point cadence instead of an integer split of the total.
         val counts = bucketArray.map { it.jsonObject.getValue("stepsNum").jsonPrimitive.long }
+        assertTrue(counts.all { it > 0 }, "every 10 s window carries cadence: $counts")
+        assertEquals(totalSteps.toLong(), counts.sum(), "bucket step counts must telescope to totalSteps")
         assertTrue(
             counts.distinct().size >= 5,
-            "step buckets must vary with cadence, got ${counts.distinct().size} distinct " +
-                "values (constant split = row 8 fingerprint)",
-        )
-        assertEquals(
-            totalSteps.toLong(),
-            counts.sum(),
-            "bucket step counts must telescope to totalSteps (T8)",
+            "step buckets must vary with cadence, got ${counts.distinct().size} distinct values",
         )
 
-        // The diff triple carries the within-bucket per-second cadence deltas: a real
-        // pedometer's max/min/avg differ; upstream's linear split pins all three at 0.0.
-        val maxima = bucketArray.map { it.jsonObject.getValue("maxDiff").jsonPrimitive.double }
-        val minima = bucketArray.map { it.jsonObject.getValue("minDiff").jsonPrimitive.double }
-        assertTrue(
-            maxima.max()> 0.0 && minima.min() < 0.0,
-            "step diff triple must be non-zero for a varying cadence " +
-                "(max=${maxima.max()}, min=${minima.min()}) — 0.0 everywhere is row 8",
-        )
-
-        // Per-bucket counts must match the cadence carried in the track.
         bucketArray.forEachIndexed { index, element ->
             val bucket = element.jsonObject
+            val speedBucket = speedArray[index].jsonObject
+            assertEquals(speedBucket.getValue("beginTime").jsonPrimitive.long, bucket.getValue("beginTime").jsonPrimitive.long)
+            assertEquals(speedBucket.getValue("endTime").jsonPrimitive.long, bucket.getValue("endTime").jsonPrimitive.long)
+            assertEquals(
+                listOf("avgDiff", "beginTime", "endTime", "flag", "id", "maxDiff", "minDiff", "queueNum", "state", "stepsNum"),
+                bucket.keys.toList(),
+                "official alphabetical step-bucket layout",
+            )
+            assertEquals(0.0, bucket.getValue("avgDiff").jsonPrimitive.double)
+            assertEquals(0.0, bucket.getValue("maxDiff").jsonPrimitive.double)
+            assertEquals(1000.0, bucket.getValue("minDiff").jsonPrimitive.double)
+            assertEquals(index + 1, bucket.getValue("id").jsonPrimitive.int)
+            assertEquals(index, bucket.getValue("queueNum").jsonPrimitive.int)
+            assertEquals(flagMs, bucket.getValue("flag").jsonPrimitive.long)
+            assertEquals(0, bucket.getValue("state").jsonPrimitive.int)
+
             val reported = bucket.getValue("stepsNum").jsonPrimitive.long
             val recomputed = stepsIn(
                 bucket.getValue("beginTime").jsonPrimitive.long,
                 bucket.getValue("endTime").jsonPrimitive.long,
             )
             assertTrue(
-                abs(recomputed - reported) <= 1.5,
-                "bucket $index reports $reported steps but the track's cadence gives " +
-                    "$recomputed — steps must come from stepRateHz, not a linear split",
+                abs(recomputed - reported) <= 2.0,
+                "bucket $index reports $reported steps but the track's cadence gives $recomputed",
             )
         }
+    }
+
+    // --- segment_json and laps_json: official boundaries and telescoping totals ---
+
+    @Test
+    fun `segmentJson follows the official boundaries and cumulative-distance rule`() {
+        val segments = Json.parseToJsonElement(body.getValue("segmentJson").jsonPrimitive.content).jsonArray
+        assertEquals(90, segments.size, "900 s run -> 90 segments")
+        val points = wirePoints()
+        val chrono = points.sortedBy { it.gainMs }
+        fun cumulativeAt(timeMs: Long): Double =
+            chrono.lastOrNull { it.gainMs <= timeMs }?.totalDis ?: 0.0
+
+        val expectedKeys = listOf(
+            "avgSpeed", "avgStep", "distance", "endTime", "flag", "id",
+            "intervalStepModel", "originAvgStep", "speedStandard", "startTime", "state",
+        )
+        var previousEnd = startMs - 6000L
+        var previousDistanceSum = 0.0
+        segments.forEachIndexed { index, element ->
+            val seg = element.jsonObject
+            assertEquals(expectedKeys, seg.keys.toList(), "official alphabetical segment layout")
+            assertEquals(index + 1, seg.getValue("id").jsonPrimitive.int)
+            assertEquals(flagMs, seg.getValue("flag").jsonPrimitive.long)
+            assertEquals(900, seg.getValue("speedStandard").jsonPrimitive.int)
+            assertEquals(0, seg.getValue("intervalStepModel").jsonPrimitive.int)
+            assertEquals(0, seg.getValue("state").jsonPrimitive.int)
+            val begin = seg.getValue("startTime").jsonPrimitive.long
+            val end = seg.getValue("endTime").jsonPrimitive.long
+            assertEquals(previousEnd, begin, "segments must be contiguous")
+            if (index == 0) {
+                assertEquals(startMs - 6000L, begin, "first segment opens at startTime-6s")
+                assertEquals(startMs + 13_000L, end, "first segment closes at startTime+13s")
+            } else if (index < segments.size - 1) {
+                assertEquals(10_000L, end - begin, "regular segments span 10 s")
+            } else {
+                assertEquals(startMs + 900_000L, end, "last segment clamps to startTime+duration")
+            }
+            val distance = seg.getValue("distance").jsonPrimitive.double
+            assertEquals(
+                cumulativeAt(end) - cumulativeAt(begin),
+                distance,
+                1e-6,
+                "segment $index distance = cumulative(end) - cumulative(start)",
+            )
+            previousDistanceSum += distance
+            val avgSpeed = seg.getValue("avgSpeed").jsonPrimitive.double
+            val speeds = chrono.filter { it.gainMs > begin && it.gainMs <= end }.map { it.speed }
+            if (speeds.isNotEmpty()) {
+                assertEquals(speeds.average(), avgSpeed, 1e-9, "segment $index avgSpeed")
+            }
+            assertEquals(
+                seg.getValue("avgStep").jsonPrimitive.int,
+                seg.getValue("originAvgStep").jsonPrimitive.int,
+            )
+            previousEnd = end
+        }
+        assertEquals(startMs + 900_000L, previousEnd, "last segment ends at run end")
+        val firstBaseline = cumulativeAt(startMs - 6000L)
+        assertEquals(
+            chrono.last().totalDis - firstBaseline,
+            previousDistanceSum,
+            1e-6,
+            "segment distances telescope to the last totalDis minus the first-segment baseline",
+        )
+    }
+
+    @Test
+    fun `lapsJson splits at whole kilometres and telescopes to the run totals`() {
+        // laps_json is an OBS artifact only (the settlement body carries segmentJson).
+        val laps = buildObsArtifacts(policy, track, startMs).lapsJson
+        assertTrue(laps.size >= 2, "a 2 km track yields at least one full lap plus a partial lap")
+        val expectedKeys = listOf(
+            "avgCadence", "avgPace", "avgStride", "cumulativeDuration", "distance",
+            "duration", "elevationGain", "endAltAbs", "endAltRel", "flag", "id",
+            "isFullLap", "lapIndex", "step",
+        )
+        val chrono = wirePoints().sortedBy { it.gainMs }
+        val totalDistance = chrono.last().totalDis
+        val initialAlt = chrono.first().bdA
+        var sumDistance = 0.0
+        var sumDuration = 0L
+        var sumSteps = 0L
+        var cumulativeDuration = 0L
+        laps.forEachIndexed { index, element ->
+            val lap = element.jsonObject
+            assertEquals(expectedKeys, lap.keys.toList(), "official alphabetical lap layout")
+            assertEquals(index + 1, lap.getValue("id").jsonPrimitive.int)
+            assertEquals(index + 1, lap.getValue("lapIndex").jsonPrimitive.int)
+            assertEquals(flagMs, lap.getValue("flag").jsonPrimitive.long)
+            val distance = lap.getValue("distance").jsonPrimitive.double
+            val duration = lap.getValue("duration").jsonPrimitive.long
+            val steps = lap.getValue("step").jsonPrimitive.long
+            cumulativeDuration += duration
+            assertEquals(cumulativeDuration, lap.getValue("cumulativeDuration").jsonPrimitive.long)
+            val isLast = index == laps.size - 1
+            if (!isLast) {
+                assertEquals(1000.0, distance, 0.0, "non-final laps are whole kilometres")
+                assertEquals("true", lap.getValue("isFullLap").jsonPrimitive.content)
+            } else {
+                assertEquals("false", lap.getValue("isFullLap").jsonPrimitive.content)
+            }
+            assertEquals(
+                duration * 1000.0 / (60.0 * distance),
+                lap.getValue("avgPace").jsonPrimitive.double,
+                1e-9,
+            )
+            assertEquals(
+                steps * 60.0 / duration,
+                lap.getValue("avgCadence").jsonPrimitive.double,
+                1e-9,
+            )
+            assertEquals(
+                distance / steps * 100.0,
+                lap.getValue("avgStride").jsonPrimitive.double,
+                1e-9,
+            )
+            val absAlt = lap.getValue("endAltAbs").jsonPrimitive.double
+            val relAlt = lap.getValue("endAltRel").jsonPrimitive.double
+            assertEquals(Math.round((absAlt - initialAlt) * 100.0) / 100.0, relAlt, 1e-9)
+            sumDistance += distance
+            sumDuration += duration
+            sumSteps += steps
+        }
+        assertEquals(totalDistance, sumDistance, 1e-6, "lap distances telescope to run_data totalDis")
+        assertEquals(900L, sumDuration, "lap durations telescope to durationSec")
+        assertEquals(
+            body.getValue("totalSteps").jsonPrimitive.long,
+            sumSteps,
+            "lap steps telescope to totalSteps",
+        )
     }
 
     // --- fixture sanity ---
@@ -221,42 +417,78 @@ class GpsFingerprintTest {
 
     // --- helpers ---
 
-    /** One parsed `allLocJson` sample: wire time, position, accuracy, validity. */
-    private data class WirePoint(val timeMs: Long, val lat: Double, val lng: Double, val accuracy: Double, val isValid: Boolean)
+    /** One parsed official `allLocJson` point. */
+    private data class WirePoint(
+        val raw: JsonObject,
+        val id: Int,
+        val type: Int,
+        val flag: Long,
+        val gLat: Double,
+        val gLng: Double,
+        val lat: Double,
+        val lng: Double,
+        val gainTime: String,
+        val gainMs: Long,
+        val totalTime: Int,
+        val queueNum: Int,
+        val totalDis: Double,
+        val validDis: Double,
+        val validTime: Int,
+        val avgSpeed: Double,
+        val speed: Double,
+        val bdS: Double,
+        val bdD: Double,
+        val bdA: Double,
+        val count: Int,
+        val radius: Double,
+        val state: Int,
+        val locType: Int,
+        val coorType: String,
+        val bdG: Int,
+        val dtr: Double,
+        val stepDistance: Double,
+        val locationId: String,
+    )
 
     private fun wirePoints(): List<WirePoint> {
         val array = Json.parseToJsonElement(body.getValue("allLocJson").jsonPrimitive.content).jsonArray
+        val format = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        }
         return array.map {
-            val point = it.jsonObject
+            val p = it.jsonObject
             WirePoint(
-                timeMs = point.getValue("time").jsonPrimitive.long,
-                lat = point.getValue("lat").jsonPrimitive.double,
-                lng = point.getValue("lon").jsonPrimitive.double,
-                accuracy = point.getValue("accuracy").jsonPrimitive.double,
-                isValid = point.getValue("isValid").jsonPrimitive.boolean,
+                raw = p,
+                id = p.getValue("id").jsonPrimitive.int,
+                type = p.getValue("type").jsonPrimitive.int,
+                flag = p.getValue("flag").jsonPrimitive.long,
+                gLat = p.getValue("gLat").jsonPrimitive.double,
+                gLng = p.getValue("gLng").jsonPrimitive.double,
+                lat = p.getValue("lat").jsonPrimitive.double,
+                lng = p.getValue("lng").jsonPrimitive.double,
+                gainTime = p.getValue("gainTime").jsonPrimitive.content,
+                gainMs = format.parse(p.getValue("gainTime").jsonPrimitive.content)!!.time,
+                totalTime = p.getValue("totalTime").jsonPrimitive.int,
+                queueNum = p.getValue("queueNum").jsonPrimitive.int,
+                totalDis = p.getValue("totalDis").jsonPrimitive.double,
+                validDis = p.getValue("validDis").jsonPrimitive.double,
+                validTime = p.getValue("validTime").jsonPrimitive.int,
+                avgSpeed = p.getValue("avgSpeed").jsonPrimitive.double,
+                speed = p.getValue("speed").jsonPrimitive.double,
+                bdS = p.getValue("bdS").jsonPrimitive.double,
+                bdD = p.getValue("bdD").jsonPrimitive.double,
+                bdA = p.getValue("bdA").jsonPrimitive.double,
+                count = p.getValue("count").jsonPrimitive.int,
+                radius = p.getValue("radius").jsonPrimitive.double,
+                state = p.getValue("state").jsonPrimitive.int,
+                locType = p.getValue("locType").jsonPrimitive.int,
+                coorType = p.getValue("coorType").jsonPrimitive.content,
+                bdG = p.getValue("bdG").jsonPrimitive.int,
+                dtr = p.getValue("dtr").jsonPrimitive.double,
+                stepDistance = p.getValue("stepDistance").jsonPrimitive.double,
+                locationId = p.getValue("locationId").jsonPrimitive.content,
             )
         }
-    }
-
-        /** Haversine distance the wire samples move inside the absolute window. */
-    private fun distanceIn(points: List<WirePoint>, beginMs: Long, endMs: Long): Double {
-        fun cumAt(timeMs: Long): Double {
-            if (timeMs <= points.first().timeMs) return 0.0
-            var cum = 0.0
-            for (i in 1 until points.size) {
-                val a = points[i - 1]
-                val b = points[i]
-                val segment = Geo.distanceM(LatLng(a.lat, a.lng), LatLng(b.lat, b.lng))
-                if (b.timeMs >= timeMs) {
-                    val span = b.timeMs - a.timeMs
-val fraction = if (span == 0L) 1.0 else (timeMs - a.timeMs).toDouble() / span
-                    return cum + segment * fraction.coerceIn(0.0, 1.0)
-                }
-                cum += segment
-            }
-            return cum
-        }
-        return cumAt(endMs) - cumAt(beginMs)
     }
 
     /** Steps the track's cadence assigns to the absolute window, by wire time. */

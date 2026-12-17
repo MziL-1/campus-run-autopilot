@@ -12,13 +12,22 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.add
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.Random
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
 import kotlin.math.floor
+import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * 31-field settlement request assembly, ported from upstream
@@ -35,6 +44,26 @@ import kotlin.math.roundToInt
  * fields is null upstream, so no key is omitted — except `goalId`, which upstream signs
  * as the literal string `"null"` (builder.py:177) while the body carries JSON `null`
  * (builder.py:237); the rendering helper reproduces exactly that.
+ *
+ * ### Official OBS payload structures (captured from rrid=1393052063)
+ *
+ * The live official App reads every run artefact from OBS and expects the official
+ * container shapes (see `reference/out/track-investigation/`):
+ *
+ * - `run_data` is `{"allLocJson":"<array of 27-field points>","useZip":false}`; points are
+ *   ordered by `id`, carry system-A coordinates in `gLat`/`gLng` (`lat`/`lng` = -1.0),
+ *   `type=5` start marker at `startTime-13s`, first `type=0` at `startTime-6s`, regular
+ *   5 s samples at `startTime+3+5k`, checkpoint hits `type=2`, final `type=6`.
+ * - `fixed_point_json` / settlement `fivePointJson`:
+ *   `{"fivePointJson":"[...]","freedomShowFence":false,"geoFencesJson":"[]","runAreaId":-1,"useZip":false}`
+ *   with 11 alphabetical point fields, `flag = startTimeMs - 2710`, `id=1..n`,
+ *   `position=0..n-1`.
+ * - `speed_json` / `step_freq_json` are `floor(duration/10)` contiguous 10 s windows
+ *   beginning at `flag+2069` (= `startTime-641ms`), independent ±15 ms boundary jitter
+ *   shared between the two arrays; `id=1..n`, `queueNum=0..n-1`.
+ * - `segment_json` starts at `startTime-6s`, first segment ends `startTime+13s`, then
+ *   10 s steps with the last clamped to `startTime+duration`.
+ * - `laps_json` splits at whole kilometres with a final partial lap.
  *
  * ### Field derivations (upstream formulas, unchanged — except `speed`, see below)
  *
@@ -72,14 +101,6 @@ import kotlin.math.roundToInt
  * `avgPower = 150`. The settlement salt comes from `params.signSalt`, whose value is
  * byte-identical to upstream `running/config.py` `SPORT_STATIC_SALT`
  * (`2slhe02lsfiwowlcixisla_sls-_slaor`).
- *
- * [fivePointJson] builds the sportType=1 envelope of builder.py:210-219: the server's
- * own issued entries when [RunPolicy.issuedPoints] is present (the five-point API path,
- * upstream `FivePoint.to_dict`), the `requiredPoints`/`optionalPoints` coordinate
- * reconstruction otherwise, `runAreaId=-1` (upstream builder default; the live area id
- * is not in the model) and `geoFencesJson:"[]"` for a school without fences
- * (builder.py:217-218). The SAME string feeds the `fivePointJson` body field here and
- * the OBS `fixed_point_json` (builder.py:284) — see [fivePointJson].
  */
 object Settlement {
 
@@ -110,6 +131,8 @@ object Settlement {
             ?: throw IllegalArgumentException("settlement uid must be numeric, got ${handle.uid}")
         val unid = handle.unid.toLongOrNull() ?: 0 // upstream int(self.unid or 0)
         val complete = totals.totalDis >= SEL_DISTANCE_M && totals.durationSec >= SEL_RUN_TIME_S
+
+        val artifacts = buildObsArtifacts(policy, track, startTimeMs, totals)
 
         // The 31 upstream sign fields, in upstream sign_map order (builder.py:165-197).
         val signValues = linkedMapOf<String, JsonElement>(
@@ -156,8 +179,8 @@ object Settlement {
             .joinToString("&")
 
         val extras = mapOf<String, JsonElement>(
-            "allLocJson" to JsonPrimitive(allLocJson(track, startTimeMs)),
-            "fivePointJson" to JsonPrimitive(fivePointJson(policy)),
+            "allLocJson" to JsonPrimitive(artifacts.allLocJsonArray),
+            "fivePointJson" to JsonPrimitive(artifacts.fixedPointJson),
             "isUpload" to JsonPrimitive(false),
             "latitude" to JsonPrimitive(track.first().lat),
             "longitude" to JsonPrimitive(track.first().lng),
@@ -166,10 +189,10 @@ object Settlement {
             "originalSign" to JsonPrimitive(originalSign),
             "recordUrl" to JsonPrimitive(""),
             "roomId" to JsonPrimitive(0),
-            "segmentJson" to JsonPrimitive("[]"),
+            "segmentJson" to JsonPrimitive(artifacts.segmentJson.toString()),
             "signature" to JsonPrimitive(signature),
-            "speedPerTenSec" to speedBuckets(track, startTimeMs),
-            "stepsPerTenSec" to stepBuckets(track, startTimeMs),
+            "speedPerTenSec" to artifacts.speedBuckets,
+            "stepsPerTenSec" to artifacts.stepBuckets,
         )
 
         // Upstream save_record key order (builder.py:225-271): sign fields and extras
@@ -196,31 +219,22 @@ object Settlement {
         pyRound(totals.durationSec * 1_000_000.0 / (60.0 * totals.totalDis)).toInt()
 
     /**
-     * Upstream `fivePointJson` sportType=1 envelope (builder.py:210-219): the SAME string
-     * the save/record body carries AND the string [RunUploader] gzips into the OBS
-     * `fixed_point_json` (builder.py:284 — upstream builds ONE `five_pt_json` value and
-     * consumes it twice, so the two can never diverge).
+     * Official `fivePointJson` envelope shared by the settlement body and OBS
+     * `fixed_point_json` (ONE string, two consumers). Outer key order and the 11
+     * alphabetical point fields mirror real rrid=1393052063:
      *
-     * - [RunPolicy.issuedPoints] non-empty (the five-point API path): re-emit the
-     *   server's own entries exactly the way upstream's `FivePoint.to_dict` does
-     *   (running/models.py:38-48) — the `raw` subset (`id,flag,state,glat,glon,glng`,
-     *   the key tuple of builder.py:94) first, then `lat, lon, isFixed, isPass:true,
-     *   pointName, position` — preserving the server's names, positions and ORDER
-     *   instead of the self-invented `P_n` numbering this port used to send.
-     * - Otherwise (fence `passPoints` path): the coordinate-only reconstruction, because
-     *   [RunPolicy] keeps no raw entries there (documented approximation; the live school
-     *   has no `passPoints` at all).
-     * - `geoFencesJson` follows builder.py:217-218 with client.py:180's call: production
-     *   always passes the fence list, so a school with no `geoFences` (the live school)
-     *   carries the literal `"[]"`. When the school DOES advertise a polygon we cannot
-     *   rebuild upstream's raw fence objects from [RunPolicy.fence], so the key is
-     *   omitted — builder's own `geo_fences_json=None` path, which appends nothing.
+     * `{"fivePointJson":"[...]","freedomShowFence":false,"geoFencesJson":"[]",
+     *   "runAreaId":-1,"useZip":false}`
+     *
+     * Point fields: `flag` = [flagMs], `glat`/`glon` = system A (official App geometry),
+     * `lat`/`lon` = system B (server's parallel coordinate set), `id` = 1..n server order,
+     * `position` = 0-based order, `state=0`, `isPass=true`.
      */
-    fun fivePointJson(policy: RunPolicy): String {
+    fun fivePointJson(policy: RunPolicy, flagMs: Long): String {
         val inner = if (policy.issuedPoints.isNotEmpty()) {
             buildJsonArray {
                 policy.issuedPoints.forEachIndexed { index, issued ->
-                    add(issuedPointJson(issued, index))
+                    add(issuedPointJson(issued, index, flagMs))
                 }
             }.toString()
         } else {
@@ -229,31 +243,53 @@ object Settlement {
                 points.forEachIndexed { index, (point, fixed) ->
                     add(
                         buildJsonObject {
+                            put("flag", flagMs)
+                            put("glat", point.lat)
+                            put("glon", point.lng)
+                            put("id", index + 1)
+                            put("isFixed", fixed)
+                            put("isPass", true)
                             put("lat", point.lat)
                             put("lon", point.lng)
-                            put("isFixed", fixed)
-                            put("isPass", true) // upstream marks every checkpoint passed
                             put("pointName", "P_${index + 1}")
-                            put("position", index + 1)
+                            put("position", index)
+                            put("state", 0)
                         },
                     )
                 }
             }.toString()
         }
         return buildJsonObject {
-            put("useZip", false)
             put("fivePointJson", inner)
-            put("runAreaId", -1)
             put("freedomShowFence", false)
             // Append rule (builder.py:217-218): only when the fence list is known — and
             // the live school's list is empty, i.e. the upstream literal "[]".
             if (policy.fence.isEmpty()) put("geoFencesJson", "[]")
+            put("runAreaId", -1)
+            put("useZip", false)
         }.toString()
     }
 }
 
 /** Derived run totals shared with the OBS payload ([RunUploader]). */
 internal data class TrackTotals(val durationSec: Int, val totalDis: Int, val totalSteps: Int)
+
+/** The run-level flag shared by every official OBS artefact: `startTimeMs - 2710`. */
+internal const val RUN_FLAG_OFFSET_MS = 2710L
+
+internal fun runFlagMs(startTimeMs: Long): Long = startTimeMs - RUN_FLAG_OFFSET_MS
+
+/** Everything the OBS payload and settlement body publish about one run. */
+internal data class ObsArtifacts(
+    val flagMs: Long,
+    val allLocJsonArray: String,
+    val runDataObject: String,
+    val fixedPointJson: String,
+    val speedBuckets: JsonArray,
+    val stepBuckets: JsonArray,
+    val segmentJson: JsonArray,
+    val lapsJson: JsonArray,
+)
 
 /**
  * Upstream `validate_totals` + `check_track` totals derivation over a 1 Hz [TrackPoint]
@@ -284,203 +320,583 @@ internal fun deriveTotals(track: List<TrackPoint>): TrackTotals {
 }
 
 /**
- * Upstream `allLocJson`: one `GpsPoint.to_dict()` per sample, absolute epoch ms.
- *
- * Realism divergence from upstream's constant defaults (retro-anomaly diagnosis §1
- * rows 1-2, brief items 1-2): `accuracy` carries the synthesizer's per-sample
- * [TrackPoint.accuracyM] (seeded 4-18 m autocorrelated drift) and `time` adds
- * [TrackPoint.timeJitterMs] (sub-second jitter; the first/last anchors stay exact so
- * `startTime`/`stopTime` and upstream `check_track`'s endpoint rules still hold) —
- * the fingerprints a semester-level statistical sweep can read straight off
- * `run_data`. Hand-built tracks keep upstream's `3.0` / strict-grid behaviour via
- * the [TrackPoint] defaults.
- *
- * `isValid` deliberately stays `true` on EVERY point (documented choice, diagnosis
- * row 3 / brief item 7): a server-side invalid-point drop could skip a pinned
- * checkpoint and flip the type 9 「按顺序通过所有点位」 recheck — the exact rule we
- * must not endanger — so point-level realism is carried by the accuracy drift
- * instead of validity flags.
+ * One chronological run_data point. Internal mutable holder; [buildObsArtifacts]
+ * serializes it to the official 27-field structure.
  */
-internal fun allLocJson(track: List<TrackPoint>, startTimeMs: Long): String =
-    buildJsonArray {
-        track.forEach { point ->
-            add(
-                buildJsonObject {
-                    put("lat", point.lat)
-                    put("lon", point.lng)
-put("time", startTimeMs + point.elapsedSec * 1000L + point.timeJitterMs)
-                    put("speed", point.speedMps)
-                    put("accuracy", point.accuracyM)
-                    put("isValid", true)
-                },
-            )
-        }
-    }.toString()
-
-/**
- * 10 s distance buckets with upstream `consistency.time_buckets` window/queue semantics
- * *derived from the same samples `allLocJson` publishes* (retro-anomaly §1 row 7,
- * brief item 5): the cumulative haversine distance is interpolated at each bucket
- * boundary over the wire timeline, scaled so the buckets telescope to
- * [TrackTotals.totalDis] exactly, then floor-differenced in cents — the same integer
- * arithmetic upstream applies, so a uniform track still reproduces upstream's bytes
- * (SettlementTest golden) while a synthesized track's buckets finally move with its
- * varying speeds instead of the constant 26.71 m that contradicted run_data's ±12 %
- * speed wander by cross-check.
- */
-internal fun speedBuckets(track: List<TrackPoint>, startTimeMs: Long): JsonArray {
-    val totals = deriveTotals(track)
-    val boundaryCents = distanceCentsAtBoundaries(track, startTimeMs, totals)
-    return bucketWindows(totals) { begin, end, index ->
-        val cents = boundaryCents[index] - boundaryCents[index - 1]
-        buildJsonObject {
-            put("distance", cents / 100.0)
-            put("beginTime", startTimeMs + begin)
-            put("endTime", startTimeMs + end)
-            put("flag", 0)
-            put("state", 0)
-            put("queueNum", index)
-        }
-    }
+private class RawRunPoint(
+    var id: Int,
+    var type: Int,
+    val gainSec: Long,
+    val lat: Double,
+    val lng: Double,
+    val speed: Double,
+) {
+    var totalDis: Double = 0.0
+    var avgSpeed: Double = 0.0
+    var bdS: Double = 0.0
+    var bdD: Double = 0.0
+    var bdA: Double = 0.0
+    var count: Int = 0
 }
 
-/**
- * Cumulative bucket-boundary distances in cents (1/100 m): boundary `k`sits at
- * `min(k × 10 s, duration)` on the WIRE timeline (point times incl. jitter), scaled
- * by`totalDis × 100 / pathLength` so the final boundary lands on `totalDis` exactly —
- * the floor-differenced buckets then telescope to [TrackTotals.totalDis] to the cent
- * (T8's sum invariant) while every single bucket matches the distance the wire
- * samples actually cover.
- */
-private fun distanceCentsAtBoundaries(
+internal fun buildObsArtifacts(
+    policy: RunPolicy,
+    track: List<TrackPoint>,
+    startTimeMs: Long,
+    totals: TrackTotals = deriveTotals(track),
+): ObsArtifacts {
+    val flagMs = runFlagMs(startTimeMs)
+    val chrono = buildRunDataPoints(policy, track, startTimeMs, totals, flagMs)
+
+    // id order: type0 (id=1) first, type5 (id=2) second, then chronological id=3..N.
+    val byId = ArrayList<RawRunPoint>(chrono.size)
+    byId += chrono[1]
+    byId += chrono[0]
+    for (i in 2 until chrono.size) byId += chrono[i]
+    byId.forEachIndexed { index, point -> point.id = index + 1 }
+
+    val allLocArray = buildJsonArray {
+        byId.forEach { add(runDataPointJson(it, flagMs, startTimeMs)) }
+    }.toString()
+    val runDataObject = buildJsonObject {
+        put("allLocJson", allLocArray)
+        put("useZip", false)
+    }.toString()
+
+    val windows = bucketWindows(startTimeMs, flagMs, totals.durationSec)
+    val speedBuckets = buildSpeedBuckets(chrono, windows, flagMs)
+    val stepBuckets = buildStepBuckets(track, windows, totals, startTimeMs, flagMs)
+    val segmentJson = buildSegmentJson(track, chrono, startTimeMs, totals, flagMs)
+    val lapsJson = buildLapsJson(chrono, startTimeMs, totals, flagMs)
+
+    return ObsArtifacts(
+        flagMs = flagMs,
+        allLocJsonArray = allLocArray,
+        runDataObject = runDataObject,
+        fixedPointJson = Settlement.fivePointJson(policy, flagMs),
+        speedBuckets = speedBuckets,
+        stepBuckets = stepBuckets,
+        segmentJson = segmentJson,
+        lapsJson = lapsJson,
+    )
+}
+
+private fun buildRunDataPoints(
+    policy: RunPolicy,
     track: List<TrackPoint>,
     startTimeMs: Long,
     totals: TrackTotals,
-): LongArray {
-    val durationMs = totals.durationSec * 1000L
-    val bucketCount = ((durationMs + BUCKET_MS - 1) / BUCKET_MS).toInt()
-    val times = LongArray(track.size) { startTimeMs + track[it].elapsedSec * 1000L + track[it].timeJitterMs }
-    val cumulative = DoubleArray(track.size)
-    for (i in 1 until track.size) {
-        cumulative[i] = cumulative[i - 1] + Geo.distanceM(
-            LatLng(track[i - 1].lat, track[i - 1].lng),
-            LatLng(track[i].lat, track[i].lng),
+    flagMs: Long,
+): List<RawRunPoint> {
+    val startSec = startTimeMs / 1000L // epoch times in this app are positive
+    val durationSec = totals.durationSec
+    val first = track.first()
+    val second = track[1]
+
+    // type5 starts ~3.4 m behind the first run sample (real sample: 3.4267 m at -13 s).
+    val mPerLat = Geo.distanceM(LatLng(first.lat, first.lng), LatLng(first.lat + 1.0, first.lng))
+    val mPerLng = Geo.distanceM(LatLng(first.lat, first.lng), LatLng(first.lat, first.lng + 1.0))
+    val dx = (second.lng - first.lng) * mPerLng
+    val dy = (second.lat - first.lat) * mPerLat
+    val norm = sqrt(dx * dx + dy * dy)
+    val backDist = 3.4266796112060547
+    val backX = if (norm > 1e-9) -dx / norm * backDist else -backDist
+    val backY = if (norm > 1e-9) -dy / norm * backDist else 0.0
+    val type5Lat = first.lat + backY / mPerLat
+    val type5Lng = first.lng + backX / mPerLng
+
+    val chrono = ArrayList<RawRunPoint>()
+    chrono += RawRunPoint(
+        id = 0,
+        type = 5,
+        gainSec = startSec - 13L,
+        lat = type5Lat,
+        lng = type5Lng,
+        speed = 0.0,
+    )
+    chrono += RawRunPoint(
+        id = 0,
+        type = 0,
+        gainSec = startSec - 6L,
+        lat = first.lat,
+        lng = first.lng,
+        speed = 34.01,
+    )
+
+    val noiseRng = Random(flagMs xor (durationSec.toLong() * 0x3C6EF372FE94F82BL))
+    var lastCoord = LatLng(first.lat, first.lng)
+    var previousCoord = lastCoord
+    var e = 3
+    while (e < durationSec) {
+        val sample = sampleTrackAt(track, e.toDouble())
+        val noise = 1.0 + (noiseRng.nextDouble() - 0.5) * 0.24
+        // The first regular sample is a GPS-startup glitch in the official App (14.72).
+        val speed = if (e == 3) 14.72 else round2(max(0.0, sample.speedMps * noise))
+        previousCoord = lastCoord
+        chrono += RawRunPoint(
+            id = 0,
+            type = 0,
+            gainSec = startSec + e,
+            lat = sample.lat,
+            lng = sample.lng,
+            speed = speed,
+        )
+        lastCoord = LatLng(sample.lat, sample.lng)
+        e += 5
+    }
+
+    // Final type=6 is the GPS-drift end marker: a ~5.6 m position jump at run end with a
+    // glitch speed (real sample: 14.67, ~5.6 m from id128, avgSpeed 1.14). It does NOT
+    // add to totalDis — id129 keeps id128's totalDis in the real sample.
+    val stepX = (lastCoord.lng - previousCoord.lng) * mPerLng
+    val stepY = (lastCoord.lat - previousCoord.lat) * mPerLat
+    val stepNorm = sqrt(stepX * stepX + stepY * stepY)
+    val driftDist = 5.6
+    val driftX = if (stepNorm > 1e-9) -stepY / stepNorm * driftDist else driftDist
+    val driftY = if (stepNorm > 1e-9) stepX / stepNorm * driftDist else 0.0
+    chrono += RawRunPoint(
+        id = 0,
+        type = 6,
+        gainSec = startSec + durationSec,
+        lat = lastCoord.lat + driftY / mPerLat,
+        lng = lastCoord.lng + driftX / mPerLng,
+        speed = 14.67,
+    )
+
+    // Mark checkpoint hits (type=2) among the regular 5 s samples, in fixed-point order.
+    val targets = if (policy.issuedPoints.isNotEmpty()) {
+        policy.issuedPoints.map { it.gcj }
+    } else {
+        policy.requiredPoints + policy.optionalPoints
+    }
+    if (targets.isNotEmpty()) {
+        val used = BooleanArray(chrono.size)
+        val regularRange = 2 until (chrono.size - 1) // excludes type5/id1 and final type6
+        for (target in targets) {
+            var bestIndex = -1
+            var bestDistance = Double.MAX_VALUE
+            for (i in regularRange) {
+                if (used[i]) continue
+                val d = Geo.distanceM(LatLng(chrono[i].lat, chrono[i].lng), target)
+                if (d < bestDistance) {
+                    bestDistance = d
+                    bestIndex = i
+                }
+            }
+            if (bestIndex >= 0) {
+                used[bestIndex] = true
+                chrono[bestIndex].type = 2
+            }
+        }
+    }
+
+    // Derived chronological fields: cumulative haversine, avgSpeed, smoothed speed,
+    // heading, altitude and satellite count.
+    var ema = 0.0
+    for (i in chrono.indices) {
+        val p = chrono[i]
+        p.bdA = altitudeAt(p.gainSec - startSec)
+        p.count = satelliteCount(flagMs, p.gainSec)
+        if (i == 0) {
+            p.totalDis = 0.0
+            p.avgSpeed = 0.0
+            p.bdS = 0.0
+            p.bdD = 0.0
+        } else {
+            val prev = chrono[i - 1]
+            val dist = Geo.distanceM(LatLng(prev.lat, prev.lng), LatLng(p.lat, p.lng))
+            p.totalDis = if (p.type == 6) prev.totalDis else prev.totalDis + dist
+            val dt = (p.gainSec - prev.gainSec).toDouble()
+            p.avgSpeed = if (dt > 0.0) round2(dist / dt) else 0.0
+            p.bdD = if (dist > 1e-6) bearingDeg(LatLng(prev.lat, prev.lng), LatLng(p.lat, p.lng)) else prev.bdD
+            ema = if (i == 1) p.avgSpeed else 0.7 * ema + 0.3 * p.avgSpeed
+            p.bdS = round2(max(0.0, ema))
+        }
+    }
+    return chrono
+}
+
+private data class TrackSample(val lat: Double, val lng: Double, val speedMps: Double)
+
+private fun sampleTrackAt(track: List<TrackPoint>, elapsed: Double): TrackSample {
+    if (elapsed <= track.first().elapsedSec) {
+        val p = track.first()
+        return TrackSample(p.lat, p.lng, p.speedMps)
+    }
+    if (elapsed >= track.last().elapsedSec) {
+        val p = track.last()
+        return TrackSample(p.lat, p.lng, p.speedMps)
+    }
+    var lo = 0
+    var hi = track.size - 1
+    while (lo + 1 < hi) {
+        val mid = (lo + hi) / 2
+        if (track[mid].elapsedSec <= elapsed) lo = mid else hi = mid
+    }
+    val a = track[lo]
+    val b = track[hi]
+    val span = (b.elapsedSec - a.elapsedSec).toDouble()
+    val f = if (span <= 0.0) 1.0 else ((elapsed - a.elapsedSec) / span).coerceIn(0.0, 1.0)
+    return TrackSample(
+        lat = a.lat + (b.lat - a.lat) * f,
+        lng = a.lng + (b.lng - a.lng) * f,
+        speedMps = a.speedMps + (b.speedMps - a.speedMps) * f,
+    )
+}
+
+private fun runDataPointJson(p: RawRunPoint, flagMs: Long, startTimeMs: Long): JsonObject {
+    val startSec = startTimeMs / 1000L
+    val totalTime = max(0, (p.gainSec - startSec).toInt())
+    val queueNum = if (totalTime < 5) 0 else (totalTime - 5) / 10
+    return buildJsonObject {
+        put("avgSpeed", p.avgSpeed)
+        put("bdA", p.bdA)
+        put("bdD", p.bdD)
+        put("bdG", 1)
+        put("bdS", p.bdS)
+        put("coorType", "gcj02")
+        put("count", p.count)
+        put("dtr", 0.0)
+        put("flag", flagMs)
+        put("gLat", p.lat)
+        put("gLng", p.lng)
+        put("gainTime", formatGainTime(p.gainSec))
+        put("id", p.id)
+        put("lat", -1.0)
+        put("lng", -1.0)
+        put("locType", 1)
+        put("locationId", "")
+        put("queueNum", queueNum)
+        put("radius", RADIUS_DEFAULT)
+        put("speed", p.speed)
+        put("state", 1)
+        put("stepDistance", 0.0)
+        put("totalDis", p.totalDis)
+        put("totalTime", totalTime)
+        put("type", p.type)
+        put("validDis", p.totalDis)
+        put("validTime", totalTime)
+    }
+}
+
+/** `gainTime` is the platform's China wall clock (Asia/Shanghai), independent of device TZ. */
+private fun formatGainTime(gainSec: Long): String =
+    SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+        timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+    }.format(Date(gainSec * 1000L))
+
+private fun altitudeAt(t: Long): Double {
+    val x = t.toDouble()
+    val value = 94.5 +
+        3.5 * sin(2 * PI * x / 190.0 + 0.6) +
+        1.5 * sin(2 * PI * x / 67.0 + 1.1) +
+        0.6 * sin(2 * PI * x / 23.0)
+    return round2(value)
+}
+
+private fun satelliteCount(flagMs: Long, gainSec: Long): Int {
+    val x = flagMs * 31L + gainSec * 131L
+    val h = (x xor (x ushr 33)) * -49064778989728563L
+    val v = (h xor (h ushr 33)) and 0x7fffffffL
+    return 46 + (v % 37L).toInt()
+}
+
+private fun bearingDeg(a: LatLng, b: LatLng): Double {
+    val lat1 = Math.toRadians(a.lat)
+    val lat2 = Math.toRadians(b.lat)
+    val dLng = Math.toRadians(b.lng - a.lng)
+    val y = sin(dLng) * cos(lat2)
+    val x = cos(lat1) * sin(lat2) - sin(lat1) * cos(lat2) * cos(dLng)
+    val deg = Math.toDegrees(atan2(y, x))
+    return round2(((deg % 360.0) + 360.0) % 360.0)
+}
+
+private fun round2(value: Double): Double {
+    val rounded = kotlin.math.round(value * 100.0) / 100.0
+    return if (rounded == 0.0) 0.0 else rounded
+}
+
+private data class BucketWindow(val index: Int, val begin: Long, val end: Long)
+
+/**
+ * `floor(durationSec/10)` contiguous 10 s windows beginning at `startTimeMs - 641`,
+ * with deterministic ±15 ms jitter shared by speed and step buckets.
+ */
+private fun bucketWindows(startTimeMs: Long, flagMs: Long, durationSec: Int): List<BucketWindow> {
+    val count = max(1, durationSec / 10)
+    val firstBegin = flagMs + 2069L // = startTimeMs - 641
+    val rng = Random(flagMs xor (durationSec.toLong() shl 32))
+    val boundaries = LongArray(count + 1)
+    boundaries[0] = firstBegin
+    for (i in 1..count) {
+        boundaries[i] = firstBegin + i * 10_000L + (rng.nextInt(31) - 15)
+    }
+    return List(count) { i -> BucketWindow(i, boundaries[i], boundaries[i + 1]) }
+}
+
+/** Last chronological run_data point at or before [timeMs], or null if none yet. */
+private fun lastPointAtOrBefore(chrono: List<RawRunPoint>, timeMs: Long): RawRunPoint? {
+    var result: RawRunPoint? = null
+    for (p in chrono) {
+        if (p.gainSec * 1000L <= timeMs) result = p else break
+    }
+    return result
+}
+
+internal fun allLocJson(track: List<TrackPoint>, startTimeMs: Long): String =
+    buildObsArtifacts(RunPolicy(emptyList(), emptyList(), emptyList(), 0, 0, 0, 0, 0, 0, null), track, startTimeMs)
+        .allLocJsonArray
+
+internal fun speedBuckets(track: List<TrackPoint>, startTimeMs: Long): JsonArray =
+    buildObsArtifacts(RunPolicy(emptyList(), emptyList(), emptyList(), 0, 0, 0, 0, 0, 0, null), track, startTimeMs)
+        .speedBuckets
+
+internal fun stepBuckets(track: List<TrackPoint>, startTimeMs: Long): JsonArray =
+    buildObsArtifacts(RunPolicy(emptyList(), emptyList(), emptyList(), 0, 0, 0, 0, 0, 0, null), track, startTimeMs)
+        .stepBuckets
+
+private fun buildSpeedBuckets(
+    chrono: List<RawRunPoint>,
+    windows: List<BucketWindow>,
+    flagMs: Long,
+): JsonArray = buildJsonArray {
+    var previousCumulative = 0.0
+    for (window in windows) {
+        val point = lastPointAtOrBefore(chrono, window.end)
+        val cumulative = point?.totalDis ?: 0.0
+        val distance = cumulative - previousCumulative
+        previousCumulative = cumulative
+        add(
+            buildJsonObject {
+                put("beginTime", window.begin)
+                put("distance", distance)
+                put("endTime", window.end)
+                put("flag", flagMs)
+                put("id", window.index + 1)
+                put("queueNum", window.index)
+                put("state", 0)
+            },
         )
     }
-    val totalM = cumulative.last()
-    val targetCents = totals.totalDis * 100L
-    val scale = if (totalM > 0.0) targetCents / totalM else 100.0
-    val boundaryCents = LongArray(bucketCount + 1)
-    var pointer = 0
-    for (bucket in 1..bucketCount) {
-        val boundaryMs = startTimeMs + minOf(bucket *BUCKET_MS, durationMs)
-        while (pointer < track.size - 2 && times[pointer + 1] < boundaryMs) pointer++
-        val metres = when {
-            boundaryMs<= times.first() -> 0.0
-            boundaryMs >= times.last() -> totalM
-            else -> {
-                val span = times[pointer + 1] - times[pointer]
-                val fraction = if (span <= 0L) 1.0 else (boundaryMs - times[pointer]).toDouble() / span
-                cumulative[pointer] + (cumulative[pointer + 1] - cumulative[pointer]) * fraction.coerceIn(0.0, 1.0)
-            }
-        }
-        boundaryCents[bucket] = floor(metres * scale + BUCKET_EPSILON).toLong()
-    }
-    return boundaryCents
 }
 
-/**
- * 10 s step buckets derived from the SAME per-point cadence (`stepRateHz`) — upstream
- * `time_buckets` windows, fed by realistic points (retro-anomaly §1 row 8, brief item
- * 6). `stepsNum` is the floor-difference of the scaled per-second accumulation (exact
- * telescoping to [TrackTotals.totalSteps]); `maxDiff`/`minDiff`/`avgDiff` carry the
- * within-bucket per-second cadence DELTAS a real pedometer reports as non-zero — a
- * documented divergence from upstream's linear split, which pins all three at 0.0
- * (a constant-cadence track still yields 0.0 here, byte-identical to the golden).
- */
-internal fun stepBuckets(track: List<TrackPoint>, startTimeMs: Long): JsonArray {
-    val totals = deriveTotals(track)
-    val seconds = totals.durationSec
-    val cellSteps = perSecondSteps(track, seconds)
-    val prefix = DoubleArray(seconds + 1)
-    for (i in 0 until seconds) prefix[i + 1] = prefix[i] + cellSteps[i]
-    val wireTotal= prefix[seconds]
-    val scale = if (wireTotal > 0.0) totals.totalSteps / wireTotal else 1.0
-    val bucketCount = (seconds + BUCKET_SECONDS - 1) / BUCKET_SECONDS
-    val boundarySteps = LongArray(bucketCount + 1)
-    for (queue in 0..bucketCount) {
-        val cell = minOf(queue * BUCKET_SECONDS, seconds)
-        boundarySteps[queue] = floor(prefix[cell] * scale + BUCKET_EPSILON).toLong()
-    }
-    return bucketWindows(totals) { begin, end, index ->
-        val steps = boundarySteps[index] - boundarySteps[index -1]
-        val from = (index - 1) * BUCKET_SECONDS
-        val to = minOf(index * BUCKET_SECONDS, seconds)
-        var maxDiff = 0.0
-        var minDiff = 0.0
-        var sumDiff = 0.0
-        var count = 0
-        for (i in from + 1 until to) {
-            val diff = cellSteps[i] - cellSteps[i - 1]
-            if (diff > maxDiff) maxDiff = diff
-            if (diff < minDiff) minDiff = diff
-            sumDiff += diff
-            count++
-        }
-        buildJsonObject {
-            put("stepsNum", steps)
-            put("beginTime", startTimeMs + begin)
-            put("endTime", startTimeMs + end)
-            put("flag", 0)
-            put("maxDiff", maxDiff)
-            put("minDiff", minDiff)
-            put("avgDiff", if (count > 0) sumDiff / count else 0.0)
-            put("state", 0)
-            put("queueNum", index)
-        }
-    }
-}
-
-/**
- * Steps attributed to each nominal 1-second cell of the wire timeline: every track
- * interval contributes `stepRateHz × overlap / 60000` to the cells its jittered wire
- * span covers — the same accumulation [deriveTotals] sums into [TrackTotals.totalSteps].
- */
-private fun perSecondSteps(track:List<TrackPoint>, seconds: Int): DoubleArray {
-    val cellSteps = DoubleArray(seconds)
-    for (i in 0 until track.size- 1) {
-        val from = track[i].elapsedSec * 1000L + track[i].timeJitterMs
-        val to = track[i + 1].elapsedSec * 1000L + track[i + 1].timeJitterMs
-        val rate = track[i].stepRateHz
-        var cursor = maxOf(from, 0L)
-        while (cursor < to) {
-            val cellEnd = cursor - cursor % 1000L + 1000L
-            val stop = minOf(cellEnd, to)
-            val overlap = stop - cursor
-            if (overlap > 0L) {
-                val cell = (cursor / 1000L).toInt()
-                if (cell in 0 until seconds) cellSteps[cell] += rate * overlap / 60_000.0
-            }
-            cursor = stop
-        }
-    }
-    return cellSteps
-}
-
-/** `for begin in range(0, duration_ms, 10000): end = min(begin + 10000, duration_ms)`. */
-private fun bucketWindows(
+private fun buildStepBuckets(
+    track: List<TrackPoint>,
+    windows: List<BucketWindow>,
     totals: TrackTotals,
-    make: (beginMs: Long, endMs: Long, queueNum: Int) -> JsonElement,
+    startTimeMs: Long,
+    flagMs: Long,
 ): JsonArray {
-    val durationMs = totals.durationSec * 1000L
+    val weights = DoubleArray(windows.size) { i ->
+        stepsOverWindow(track, startTimeMs, windows[i].begin, windows[i].end)
+    }
+    val prefix = DoubleArray(windows.size + 1)
+    for (i in windows.indices) prefix[i + 1] = prefix[i] + weights[i]
+    val totalWeight = prefix[windows.size]
+    val target = totals.totalSteps.toLong()
+    val cumulative = LongArray(windows.size + 1)
+    for (i in 1..windows.size) {
+        val fraction = if (totalWeight > 0.0) prefix[i] / totalWeight else i.toDouble() / windows.size
+        cumulative[i] = floor(target * fraction + BUCKET_EPSILON).toLong()
+    }
+    cumulative[windows.size] = target
+    for (i in 1..windows.size) if (cumulative[i] < cumulative[i - 1]) cumulative[i] = cumulative[i - 1]
+    cumulative[windows.size] = target
+
     return buildJsonArray {
-        var begin = 0L
-        var queueNum = 1
-        while (begin < durationMs) {
-            val end = minOf(begin + BUCKET_MS, durationMs)
-            add(make(begin, end, queueNum))
-            queueNum++
-            begin = end
+        for (window in windows) {
+            val steps = cumulative[window.index + 1] - cumulative[window.index]
+            add(
+                buildJsonObject {
+                    put("avgDiff", 0.0)
+                    put("beginTime", window.begin)
+                    put("endTime", window.end)
+                    put("flag", flagMs)
+                    put("id", window.index + 1)
+                    put("maxDiff", 0.0)
+                    put("minDiff", 1000.0)
+                    put("queueNum", window.index)
+                    put("state", 0)
+                    put("stepsNum", steps)
+                },
+            )
+        }
+    }
+}
+
+private fun stepsOverWindow(track: List<TrackPoint>, startTimeMs: Long, fromMs: Long, toMs: Long): Double {
+    var steps = 0.0
+    for (i in 0 until track.size - 1) {
+        val ta = startTimeMs + track[i].elapsedSec * 1000L + track[i].timeJitterMs
+        val tb = startTimeMs + track[i + 1].elapsedSec * 1000L + track[i + 1].timeJitterMs
+        val lo = max(ta, fromMs)
+        val hi = minOf(tb, toMs)
+        if (hi > lo) steps += track[i].stepRateHz * (hi - lo) / 60_000.0
+    }
+    return steps
+}
+
+private fun buildSegmentJson(
+    track: List<TrackPoint>,
+    chrono: List<RawRunPoint>,
+    startTimeMs: Long,
+    totals: TrackTotals,
+    flagMs: Long,
+): JsonArray {
+    val startBase = startTimeMs - 6000L
+    val runEnd = startTimeMs + totals.durationSec * 1000L
+    val ends = ArrayList<Long>()
+    var end = startTimeMs + 13_000L
+    while (end < runEnd) {
+        ends += end
+        end += 10_000L
+    }
+    ends += runEnd
+
+    return buildJsonArray {
+        var segStart = startBase
+        ends.forEachIndexed { index, segEnd ->
+            val startCum = lastPointAtOrBefore(chrono, segStart)?.totalDis ?: 0.0
+            val endCum = lastPointAtOrBefore(chrono, segEnd)?.totalDis ?: 0.0
+            val distance = (endCum - startCum).coerceAtLeast(0.0)
+            val durationSec = (segEnd - segStart) / 1000.0
+            val steps = stepsOverWindow(track, startTimeMs, segStart, segEnd)
+            val avgStep = if (durationSec > 0.0) pyRound(steps * 60.0 / durationSec).toInt() else 0
+            // Real segment avgSpeed tracks the mean of the instantaneous `speed` readings
+            // of points in (startTime, endTime] (verified against 55/63 segments of
+            // rrid=1393052063 within 0.05 m/s; the outliers are GPS glitch speeds).
+            val windowSpeeds = chrono.filter {
+                val t = it.gainSec * 1000L
+                t > segStart && t <= segEnd
+            }.map { it.speed }
+            val avgSpeed = if (windowSpeeds.isNotEmpty()) windowSpeeds.average() else 0.0
+            add(
+                buildJsonObject {
+                    put("avgSpeed", avgSpeed)
+                    put("avgStep", avgStep)
+                    put("distance", distance)
+                    put("endTime", segEnd)
+                    put("flag", flagMs)
+                    put("id", index + 1)
+                    put("intervalStepModel", 0)
+                    put("originAvgStep", avgStep)
+                    put("speedStandard", 900)
+                    put("startTime", segStart)
+                    put("state", 0)
+                },
+            )
+            segStart = segEnd
+        }
+    }
+}
+
+private fun buildLapsJson(
+    chrono: List<RawRunPoint>,
+    startTimeMs: Long,
+    totals: TrackTotals,
+    flagMs: Long,
+): JsonArray {
+    val startSec = startTimeMs / 1000L
+    val totalDistance = chrono.last().totalDis
+    val fullLaps = floor(totalDistance / 1000.0 + 1e-9).toInt()
+    val remainder = totalDistance - fullLaps * 1000.0
+    val targets = ArrayList<Pair<Double, Boolean>>()
+    for (k in 1..fullLaps) targets += (k * 1000.0) to true
+    if (remainder > 1e-6 || fullLaps == 0) targets += totalDistance to false
+    val lapCount = targets.size
+
+    fun timeAtDistance(targetDistance: Double): Double {
+        if (targetDistance <= 0.0) return 0.0
+        var prev = chrono.first()
+        for (p in chrono) {
+            if (p.totalDis >= targetDistance) {
+                if (p === prev) return max(0.0, (p.gainSec - startSec).toDouble())
+                val dSpan = p.totalDis - prev.totalDis
+                val frac = if (dSpan > 1e-9) {
+                    ((targetDistance - prev.totalDis) / dSpan).coerceIn(0.0, 1.0)
+                } else {
+                    1.0
+                }
+                val prevTime = max(0.0, (prev.gainSec - startSec).toDouble())
+                val curTime = max(0.0, (p.gainSec - startSec).toDouble())
+                return prevTime + (curTime - prevTime) * frac
+            }
+            prev = p
+        }
+        return totals.durationSec.toDouble()
+    }
+
+    val rawBoundaries = DoubleArray(lapCount)
+    for (i in 0 until lapCount - 1) rawBoundaries[i] = timeAtDistance(targets[i].first)
+    rawBoundaries[lapCount - 1] = totals.durationSec.toDouble()
+
+    val boundary = IntArray(lapCount)
+    var previous = 0
+    for (i in 0 until lapCount) {
+        val candidate = if (i == lapCount - 1) totals.durationSec else pyRound(rawBoundaries[i]).toInt()
+        boundary[i] = candidate.coerceIn(previous, totals.durationSec)
+        previous = boundary[i]
+    }
+    boundary[lapCount - 1] = totals.durationSec
+
+    val durations = IntArray(lapCount) { i -> boundary[i] - (if (i == 0) 0 else boundary[i - 1]) }
+    val totalDuration = totals.durationSec
+    val totalSteps = totals.totalSteps.toLong()
+    val cumSteps = LongArray(lapCount + 1)
+    for (i in 1..lapCount) {
+        val fraction = if (totalDuration > 0) boundary[i - 1].toDouble() / totalDuration else i.toDouble() / lapCount
+        cumSteps[i] = floor(totalSteps * fraction + BUCKET_EPSILON).toLong()
+    }
+    cumSteps[lapCount] = totalSteps
+    for (i in 1..lapCount) if (cumSteps[i] < cumSteps[i - 1]) cumSteps[i] = cumSteps[i - 1]
+    cumSteps[lapCount] = totalSteps
+
+    val initialAlt = chrono.first().bdA
+    val elevationGain = DoubleArray(lapCount)
+    val endAltAbs = DoubleArray(lapCount) { initialAlt }
+    for (i in 1 until chrono.size) {
+        val p = chrono[i]
+        val time = max(0, (p.gainSec - startSec).toInt())
+        var lap = lapCount - 1
+        for (j in 0 until lapCount) {
+            if (time <= boundary[j]) {
+                lap = j
+                break
+            }
+        }
+        val delta = p.bdA - chrono[i - 1].bdA
+        if (delta > 0.0) elevationGain[lap] += delta
+        endAltAbs[lap] = p.bdA
+    }
+    // Carry end altitude forward for laps with no point samples.
+    for (j in 1 until lapCount) if (endAltAbs[j] == initialAlt) endAltAbs[j] = endAltAbs[j - 1]
+
+    return buildJsonArray {
+        for (i in 0 until lapCount) {
+            val distance = targets[i].first - (if (i == 0) 0.0 else targets[i - 1].first)
+            val duration = durations[i]
+            val steps = cumSteps[i + 1] - cumSteps[i]
+            val avgPace = if (distance > 0.0 && duration >= 0) duration * 1000.0 / (60.0 * distance) else 0.0
+            val avgCadence = if (duration > 0) steps * 60.0 / duration else 0.0
+            val avgStride = if (steps > 0) distance / steps * 100.0 else 0.0
+            add(
+                buildJsonObject {
+                    put("avgCadence", avgCadence)
+                    put("avgPace", avgPace)
+                    put("avgStride", avgStride)
+                    put("cumulativeDuration", boundary[i])
+                    put("distance", distance)
+                    put("duration", duration)
+                    put("elevationGain", round2(elevationGain[i]))
+                    put("endAltAbs", round2(endAltAbs[i]))
+                    put("endAltRel", round2(endAltAbs[i] - initialAlt))
+                    put("flag", flagMs)
+                    put("id", i + 1)
+                    put("isFullLap", targets[i].second)
+                    put("lapIndex", i + 1)
+                    put("step", steps)
+                },
+            )
         }
     }
 }
@@ -510,32 +926,30 @@ internal fun pyRound(value: Double): Long {
 }
 
 /**
- * Upstream `FivePoint.to_dict()` (running/models.py:38-48) over one raw five-point
- * issuance entry: the `raw` subset first (the key tuple of builder.py:94), then the six
- * explicit fields — `lat`, `lon`, `isFixed`, `isPass`, `pointName`, `position`. The
- * server's own name/position/isFixed survive untouched; only absent keys fall back to
- * the upstream defaults (`P_{n}` name, `idx + 1` position, `isFixed` = 1).
+ * One fixed-point entry in the official 11-field alphabetical layout:
+ * `flag,glat,glon,id,isFixed,isPass,lat,lon,pointName,position,state`.
+ * `glat/glon` carry system A; `lat/lon` keep the server's system-B coordinates.
  */
-private fun issuedPointJson(issued: IssuedPoint, index: Int): JsonObject {
+private fun issuedPointJson(issued: IssuedPoint, index: Int, flagMs: Long): JsonObject {
     val raw = issued.raw
+    val gcj = issued.gcj
     return buildJsonObject {
-        UPSTREAM_RAW_POINT_KEYS.forEach { key ->
-            if (raw.containsKey(key)) put(key, raw.getValue(key))
-        }
+        put("flag", flagMs)
+        put("glat", gcj.lat)
+        put("glon", gcj.lng)
+        put("id", index + 1)
+        put("isFixed", raw.intContent("isFixed") ?: 1)
+        put("isPass", true)
         put("lat", issued.lat)
         put("lon", issued.lng)
-        put("isFixed", raw.intContent("isFixed") ?: 1)
-        put("isPass", true) // upstream marks every checkpoint passed
         // Upstream builder reads `name or pointName` (builder.py:92), and GeoPoint has
         // already normalised `name` from `pointName` (policy/models.py:93) — so the
         // server's pointName wins, then `name`, then the P_{n} default.
         put("pointName", raw.stringContent("pointName") ?: raw.stringContent("name") ?: "P_${index + 1}")
-        put("position", raw.intContent("position") ?: index + 1)
+        put("position", index)
+        put("state", 0)
     }
 }
-
-/** Upstream `FivePoint.raw` key subset — `running/builder.py:94`. */
-private val UPSTREAM_RAW_POINT_KEYS = listOf("id", "flag", "state", "glat", "glon", "glng")
 
 /** Present-but-blank/non-scalar is treated as absent; null returns null. */
 private fun JsonObject.stringContent(key: String): String? =
@@ -548,9 +962,8 @@ private fun JsonObject.intContent(key: String): Int? {
         ?: primitive.content.toDoubleOrNull()?.takeIf { it.isFinite() }?.roundToInt()
 }
 
+private const val RADIUS_DEFAULT = 3.7900925
 private const val SIGN_FIELD_COUNT = 31
-private const val BUCKET_MS = 10_000L
-private const val BUCKET_SECONDS = 10
 
 /**
  * Float guard on the floor() boundary derivation: cumulativemetres/step sums carry

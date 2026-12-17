@@ -122,13 +122,12 @@ class RunUploaderTest {
 
         assertEquals(token.uid, gunzip(payload, "uid"))
         assertEquals(handle.uuid, gunzip(payload, "uuid"))
-        assertEquals("", gunzip(payload, "rrid"))
-        assertEquals("[]", gunzip(payload, "segment_json"))
+        assertEquals("0", gunzip(payload, "rrid"))
+        val flag = runFlagMs(handle.startTimeMs)
         // builder.py:284: fixed_point_json = gzip(five_pt_json) — the SAME envelope the
-        // save/record body carries. The empty "[]" this port used to publish meant the
-        // server rebuilt record details from an EMPTY checkpoint container.
+        // save/record body carries, now in the official flag/id/0-based-position shape.
         val fixedPointJson = gunzip(payload, "fixed_point_json")
-        assertEquals(Settlement.fivePointJson(uploadPolicy()), fixedPointJson)
+        assertEquals(Settlement.fivePointJson(uploadPolicy(), flag), fixedPointJson)
         val fixedEnvelope = Json.parseToJsonElement(fixedPointJson).jsonObject
         assertEquals("[]", fixedEnvelope.getValue("geoFencesJson").jsonPrimitive.content)
         assertEquals(-1, fixedEnvelope.getValue("runAreaId").jsonPrimitive.content.toInt())
@@ -139,38 +138,73 @@ class RunUploaderTest {
             "the server's point names must reach OBS untouched",
         )
         assertEquals(
-            listOf(1, 4),
+            listOf(0, 1),
             fixedInner.map { it.jsonObject.getValue("position").jsonPrimitive.content.toInt() },
+            "official fixed-point positions are 0-based",
+        )
+        assertEquals(
+            listOf(1, 2),
+            fixedInner.map { it.jsonObject.getValue("id").jsonPrimitive.content.toInt() },
+        )
+        assertTrue(
+            fixedInner.all { it.jsonObject.getValue("flag").jsonPrimitive.content.toLong() == flag },
         )
         assertEquals(RUN_UUID, gunzip(payload, "uuid"), "OBS payload uuid == issuance uuid")
         assertEquals("", gunzip(payload, "runFaceCheck"))
         assertEquals("", gunzip(payload, "extension_json"))
-        assertEquals("", gunzip(payload, "laps_json"))
 
-        // run_data holds the full track with absolute upstream timestamps.
-        val runData = Json.parseToJsonElement(gunzip(payload, "run_data")).jsonArray
-        assertEquals(track.size, runData.size)
+        // run_data is the official {"allLocJson":"[...]","useZip":false} container.
+        val runDataObject = Json.parseToJsonElement(gunzip(payload, "run_data")).jsonObject
+        assertEquals(listOf("allLocJson", "useZip"), runDataObject.keys.toList())
+        assertEquals("false", runDataObject.getValue("useZip").jsonPrimitive.content)
+        val runData = Json.parseToJsonElement(runDataObject.getValue("allLocJson").jsonPrimitive.content).jsonArray
+        // 60 s at 5 s sampling + type5 + type0 + type6: 12 regular + 3 markers = 15.
+        assertEquals(15, runData.size)
         val first = runData.first().jsonObject
+        val second = runData[1].jsonObject
         val last = runData.last().jsonObject
-        assertEquals(track.first().lat, first.getValue("lat").jsonPrimitive.content.toDouble(), 0.0)
-        assertEquals(track.first().lng, first.getValue("lon").jsonPrimitive.content.toDouble(), 0.0)
-        assertEquals(handle.startTimeMs, first.getValue("time").jsonPrimitive.content.toLong())
-        assertEquals(handle.stopTimeMs, last.getValue("time").jsonPrimitive.content.toLong())
-        assertEquals("true", first.getValue("isValid").jsonPrimitive.content)
-        assertEquals("3.0", first.getValue("accuracy").jsonPrimitive.content)
+        assertEquals(27, first.size)
+        assertEquals(listOf(0, 5, 6), listOf(first, second, last).map { it.getValue("type").jsonPrimitive.content.toInt() })
+        assertEquals(listOf(1, 2, 15), listOf(first, second, last).map { it.getValue("id").jsonPrimitive.content.toInt() })
+        assertEquals(track.first().lat, first.getValue("gLat").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals(track.first().lng, first.getValue("gLng").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals(-1.0, first.getValue("lat").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals(-1.0, first.getValue("lng").jsonPrimitive.content.toDouble(), 0.0)
+        assertEquals(flag, first.getValue("flag").jsonPrimitive.content.toLong())
+        assertEquals(0, first.getValue("totalTime").jsonPrimitive.content.toInt())
+        assertEquals(0, second.getValue("totalTime").jsonPrimitive.content.toInt())
+        assertEquals(60, last.getValue("totalTime").jsonPrimitive.content.toInt())
 
-        // Step/speed bucket JSON matches the settlement arrays (10 s buckets for 60 s).
+        // Step/speed bucket JSON matches the official shared 10 s windows (6 buckets for 60 s).
         val steps = Json.parseToJsonElement(gunzip(payload, "step_freq_json")).jsonArray
         val speeds = Json.parseToJsonElement(gunzip(payload, "speed_json")).jsonArray
         assertEquals(6, steps.size)
         assertEquals(6, speeds.size)
-        assertEquals(steps.last().jsonObject.getValue("endTime").jsonPrimitive.content,
-            handle.stopTimeMs.toString())
+        assertEquals(flag + 2069L, speeds.first().jsonObject.getValue("beginTime").jsonPrimitive.content.toLong())
+        assertEquals(
+            speeds.last().jsonObject.getValue("endTime").jsonPrimitive.content.toLong(),
+            steps.last().jsonObject.getValue("endTime").jsonPrimitive.content.toLong(),
+            "speed/step windows are shared",
+        )
+        assertEquals(
+            deriveTotals(track).totalSteps.toLong(),
+            steps.fold(0L) { acc, e -> acc + e.jsonObject.getValue("stepsNum").jsonPrimitive.content.toLong() },
+            "step buckets telescope to totalSteps",
+        )
+        val segments = Json.parseToJsonElement(gunzip(payload, "segment_json")).jsonArray
+        assertEquals(6, segments.size)
+        assertEquals(handle.startTimeMs - 6000L, segments.first().jsonObject.getValue("startTime").jsonPrimitive.content.toLong())
+        assertEquals(handle.startTimeMs + 60_000L, segments.last().jsonObject.getValue("endTime").jsonPrimitive.content.toLong())
+        val laps = Json.parseToJsonElement(gunzip(payload, "laps_json")).jsonArray
+        assertTrue(laps.isNotEmpty(), "a sub-kilometre run still yields one partial lap")
+        assertEquals("false", laps.last().jsonObject.getValue("isFullLap").jsonPrimitive.content)
 
         // Handle: identity for settlement + timestamps spanning durationSec exactly.
         assertEquals(token.uid, handle.uid)
         assertEquals(token.unid, handle.unid)
-        val hour = SimpleDateFormat("yyyyMMddHH").format(java.util.Date(handle.startTimeMs))
+        val hour = SimpleDateFormat("yyyyMMddHH").apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        }.format(java.util.Date(handle.startTimeMs))
         assertTrue(objectKey.startsWith("run_data/$hour/"), "objectKey hour must follow startTime")
         assertEquals(60_000L, handle.stopTimeMs - handle.startTimeMs)
     }

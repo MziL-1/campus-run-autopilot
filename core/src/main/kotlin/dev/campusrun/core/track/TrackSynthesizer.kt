@@ -157,13 +157,13 @@ private const val DWELL_DEPTH_MAX = 0.22
         // the list the envelope publishes), otherwise required-then-optional — and the
         // union only appends points the envelope does not carry.
         val declaredOrder = if (policy.issuedPoints.isNotEmpty()) {
-            policy.issuedPoints.map { LatLng(it.lat, it.lng) }
+            policy.issuedPoints.map { it.gcj }
         } else {
             policy.requiredPoints + policy.optionalPoints
         }
         val pinTargets =(
             declaredOrder + policy.requiredPoints + policy.optionalPoints +
-                policy.issuedPoints.map { LatLng(it.lat, it.lng) }
+                policy.issuedPoints.map { it.gcj }
             ).distinct()
         require(pinTargets.size <= SLOT_COUNT) {
             "issued points (${pinTargets.size}) exceed loop capacity ($SLOT_COUNT)"

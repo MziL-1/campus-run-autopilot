@@ -329,8 +329,11 @@ private fun parseTaggedPoints(element: JsonElement?, field: String): List<Tagged
         val lng = point.doubleField("lng") ?: point.doubleField("lon")
             ?: throw IllegalArgumentException("$field entry is missing numeric lng/lon")
         require(lat in -90.0..90.0 && lng in -180.0..180.0) { "$field entry is out of range: $lat,$lng" }
+        // Geometry published on RunPolicy lives in system A (the gcj duplicate the official
+        // App renders) when the server sends one; fall back to lat/lng only when absent.
+        val coords = point.gcjPair() ?: LatLng(lat, lng)
         val fixed = point.intField("isFixed")
-        TaggedPoint(LatLng(lat, lng), required = fixed == null || fixed != 0)
+        TaggedPoint(coords, required = fixed == null || fixed != 0)
     }
 }
 
@@ -422,11 +425,15 @@ private fun parseCheckpoints(payload: JsonElement): Checkpoints {
             val lat = point.doubleField("lat") ?: return NO_CHECKPOINTS
             val lng = point.doubleField("lng") ?: point.doubleField("lon") ?: return NO_CHECKPOINTS
             if (lat !in -90.0..90.0 || lng !in -180.0..180.0) return NO_CHECKPOINTS
+            val issued = IssuedPoint(lat, lng, point)
             val target = if (point.intField("isFixed") == 0) optional else required
-            target += LatLng(lat, lng)
+            // required/optional/fence carry system A so synthesis and validation line up
+            // with the official App's track coordinates (IssuedPoint.lat/lng stay B for
+            // the fixed_point_json lat/lon fields).
+            target += issued.gcj
             // The whole entry is preserved (upstream GeoPoint.raw -> FivePoint.raw), so
             // the envelope keeps the server's pointName/position/id/flag/state/glat/glon.
-            raw += IssuedPoint(lat, lng, point)
+            raw += issued
         }
         return Checkpoints(required, optional, raw, sportStartTimeMs = sportStartMs(model["sportStartTime"]))
     } catch (_: IllegalArgumentException) {

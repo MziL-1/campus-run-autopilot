@@ -163,7 +163,7 @@ class RunUploader(
         putToObs(
             signedUrl,
             signedHeaders,
-            obsPayload(token.uid, uuid, track, totals, startTimeMs, Settlement.fivePointJson(policy)),
+            obsPayload(token.uid, uuid, track, policy, totals, startTimeMs),
         )
 
         return UploadHandle(token.uid, token.unid, uuid, startTimeMs, stopTimeMs)
@@ -219,28 +219,36 @@ class RunUploader(
         }
     }
 
-    /** Upstream `obs_payload` (builder.py:276-288): gzip+base64 of every run artefact. */
+    /**
+     * Upstream `obs_payload` (builder.py:276-288), upgraded to the official App's
+     * artifact shapes captured from rrid=1393052063: every bucket/point/segment/lap is
+     * generated once by [buildObsArtifacts] from the same anchor/flag the settlement
+     * body uses, so the OBS container and the save/record request can never diverge.
+     */
     private fun obsPayload(
         uid: String,
         uuid: String,
         track: List<TrackPoint>,
+        policy: RunPolicy,
         totals: TrackTotals,
         startTimeMs: Long,
-        fivePointJson: String,
-    ): JsonObject = buildJsonObject {
-        put("rrid", gzipBase64(""))
-        put("uid", gzipBase64(uid))
-        put("uuid", gzipBase64(uuid))
-        put("run_data", gzipBase64(allLocJson(track, startTimeMs)))
-        put("step_freq_json", gzipBase64(stepBuckets(track, startTimeMs).toString()))
-        put("speed_json", gzipBase64(speedBuckets(track, startTimeMs).toString()))
-        put("segment_json", gzipBase64("[]"))
-        // builder.py:284 gzips the SAME five_pt_json the save/record body carries — the
-                // checkpoint envelope the server rebuilds record details FROM (jsonFromObs).
-        put("fixed_point_json", gzipBase64(fivePointJson))
-        put("runFaceCheck", gzipBase64(""))
-        put("extension_json", gzipBase64(""))
-        put("laps_json", gzipBase64(""))
+    ): JsonObject {
+        val artifacts = buildObsArtifacts(policy, track, startTimeMs, totals)
+        return buildJsonObject {
+            put("rrid", gzipBase64("0"))
+            put("uid", gzipBase64(uid))
+            put("uuid", gzipBase64(uuid))
+            put("run_data", gzipBase64(artifacts.runDataObject))
+            put("step_freq_json", gzipBase64(artifacts.stepBuckets.toString()))
+            put("speed_json", gzipBase64(artifacts.speedBuckets.toString()))
+            put("segment_json", gzipBase64(artifacts.segmentJson.toString()))
+            // builder.py:284 gzips the SAME five_pt_json the save/record body carries — the
+            // checkpoint envelope the server rebuilds record details FROM (jsonFromObs).
+            put("fixed_point_json", gzipBase64(artifacts.fixedPointJson))
+            put("runFaceCheck", gzipBase64(""))
+            put("extension_json", gzipBase64(""))
+            put("laps_json", gzipBase64(artifacts.lapsJson.toString()))
+        }
     }
 
     /** Upstream `gzip_base64_encode`. */
@@ -252,7 +260,9 @@ class RunUploader(
 
     /** Upstream `time.strftime("%Y%m%d%H", localtime(start_time_ms / 1000))`. */
     private fun hourOf(startTimeMs: Long): String =
-        SimpleDateFormat("yyyyMMddHH", Locale.US).format(Date(startTimeMs))
+        SimpleDateFormat("yyyyMMddHH", Locale.US).apply {
+            timeZone = java.util.TimeZone.getTimeZone("Asia/Shanghai")
+        }.format(Date(startTimeMs))
 
     private companion object {
         const val OBS_TEMPORARY_PATH = "/api/obs/temporary/url"
