@@ -135,15 +135,44 @@ class GpsFingerprintTest {
             assertEquals(it.totalTime, it.validTime)
             assertEquals(it.totalDis, it.validDis, 1e-9)
             assertEquals(if (it.totalTime < 5) 0 else (it.totalTime - 5) / 10, it.queueNum, "queueNum rule")
-            assertTrue(it.speed >= 0.0 && it.speed < 40.0, "speed out of band: ${it.speed}")
+            assertTrue(it.speed >= 0.0 && it.speed < 45.0, "pace out of band: ${it.speed}")
             assertTrue(it.bdS >= 0.0 && it.bdS <= 8.0, "smoothed speed out of band: ${it.bdS}")
         }
-        // Official GPS glitch sentinels: 34.01 at the start marker, 0 on type 5, 14.72
-        // on the first regular sample, 14.67 on the final drift marker.
-        assertEquals(34.01, points[0].speed, 0.0)
-        assertEquals(0.0, points[1].speed, 0.0)
-        assertEquals(14.72, points[2].speed, 0.0)
-        assertEquals(14.67, points.last().speed, 0.0)
+        // `speed` is the instantaneous PACE (min/km) of the emitted hop, not a m/s reading:
+        // real rrid=1393052063 satisfies speed == round2(16.6667 / avgSpeed) on every point,
+        // and the odd 34.01 (start marker, 3.43 m over 7 s) / 14.67 (drift marker) readings
+        // are just slow hops.
+        assertEquals(0.0, points[1].speed, 0.0, "the type=5 first row has no previous fix")
+        points.forEach { p ->
+            if (p.avgSpeed > 0.0) {
+                // avgSpeed (m/s) x speed (min/km) == 1000/60 for every official point
+                // (real id1: 0.49 x 34.01 = 16.66, id3: 1.13 x 14.72 = 16.63). The tolerance
+                // is relative because both factors carry their own 2-decimal rounding, and a
+                // slow hop rounds away a larger share of 16.6667.
+                assertEquals(
+                    1000.0 / 60.0,
+                    p.avgSpeed * p.speed,
+                    0.02 * (1000.0 / 60.0),
+                    "speed must be the pace of avgSpeed at id=${p.id} (${p.avgSpeed} m/s vs ${p.speed})",
+                )
+            } else {
+                assertEquals(0.0, p.speed, 0.0, "no hop means no pace at id=${p.id}")
+            }
+        }
+        // The start marker sits ~3.4 m behind the first sample (7 s hop → pace ~34 min/km),
+        // and the type=6 drift marker is a short hop too — both land far above the running
+        // pace, exactly like the real record.
+        assertTrue(points[0].speed > 20.0, "start-marker pace ${points[0].speed} must reflect the 3.4 m hop")
+        // The official pace band is tight: real rrid=1393052063 runs 3.61..8.59 min/km with a
+        // 5.26 median against its own 5.21 average. Near-zero dwell used to blow this out.
+        val regularPaces = points.drop(2).dropLast(1).map { it.speed }.sorted()
+        val medianPace = regularPaces[regularPaces.size / 2]
+        val inBand = regularPaces.count { it in (medianPace * 0.7)..(medianPace * 1.65) }
+        assertTrue(
+            inBand >= regularPaces.size * 0.85,
+            "pace band too loose: $inBand/${regularPaces.size} inside " +
+                "%.2f..%.2f min/km (median %.2f)".format(medianPace * 0.7, medianPace * 1.65, medianPace),
+        )
         val lastRegular = points[points.size - 2]
         val finalDrift = Geo.distanceM(
             LatLng(lastRegular.gLat, lastRegular.gLng),
@@ -158,6 +187,17 @@ class GpsFingerprintTest {
     fun `run_data carries realistic motion fingerprints`() {
         val points = wirePoints()
         assertTrue(points.map { it.count }.distinct().size >= 10, "satellite count must vary")
+        // ...but as a drifting walk, not independent noise (real lag-1 autocorrelation 0.72).
+        val counts = points.map { it.count.toDouble() }
+        val mean = counts.average()
+        val covariance = counts.zip(counts.drop(1)).sumOf { (a, b) -> (a - mean) * (b - mean) }
+        val variance = counts.sumOf { (it - mean) * (it - mean) }
+        val autocorrelation = if (variance > 0.0) covariance / variance else 0.0
+        assertTrue(
+            autocorrelation > 0.4,
+            "satellite count must drift like a real sky (lag-1 $autocorrelation, real 0.72)",
+        )
+        assertTrue(points.all { it.count in 46..82 }, "satellite count outside the device band")
         assertTrue(points.map { it.bdA }.distinct().size >= 10, "altitude must vary")
         // Heading sweeps a real loop, not a constant.
         assertTrue(points.map { it.bdD }.distinct().size >= 10, "bearing must vary")

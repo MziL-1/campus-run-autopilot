@@ -119,16 +119,31 @@ object TrackSynthesizer {
     private const val LAP_SHRINK_MIN = 0.015
     private const val LAP_SHRINK_MAX = 0.035
 
-    /** Start-walk ramp: factor at t=0 rising to 1.0 over 14–20 s. */
-    private const val RAMP_MIN_SEC = 14
-    private const val RAMP_EXTRA_SEC = 6
-    private const val RAMP_START_FACTOR = 0.35
+    /**
+     * Start-walk ramp: factor at t=0 rising to 1.0 over 6–10 s. The official record shows the
+     * runner already at pace in the first 5 s sample (real id3/id4 avgSpeed 1.13/3.63 m/s over
+     * the 9 s/5 s windows), so a long walk would leak slow paces into the run_data chords.
+     */
+    private const val RAMP_MIN_SEC = 6
+    private const val RAMP_EXTRA_SEC = 4
+    private const val RAMP_START_FACTOR = 0.78
 
     /** Checkpoint dwell: speed multiplier at the pin, over a ±0.6–1.0 m arc window. */
-    private const val DWELL_DEPTH_MIN = 0.14
-private const val DWELL_DEPTH_MAX = 0.22
+    // Official rrid=1393052063 crosses all five checkpoints WITHOUT stalling: its slowest
+    // non-start 5 s chord is 1.94 m/s against a 3.17 m/s median (0.61x), so a checkpoint is a
+    // real slowdown but never a near-stop. The previous 0.14-0.22 depth leaked 22-114 min/km
+    // values into the run_data speed field - a shape no real record has.
+    private const val DWELL_DEPTH_MIN = 0.50
+    private const val DWELL_DEPTH_MAX = 0.62
     private const val DWELL_WIDTH_MIN_M = 0.6
     private const val DWELL_WIDTH_MAX_M = 1.0
+
+    /**
+     * Floor on the stacked dynamics factor (ramp x dwell x corner): the multipliers compound,
+     * and the official record's slowest non-start 5 s chord is still 0.61x its median, so a
+     * sample is never slowed below 0.55x its base pace.
+     */
+    private const val DYNAMICS_FACTOR_FLOOR = 0.55
 
     /** Corner slowdownat turns ≥ 10°, over a ±3 m arc window. */
     private const val TURN_ANGLE_DEG = 10.0
@@ -631,7 +646,9 @@ if (turnAngleDeg(route[index - 1], route[index], route[index + 1]) >= TURN_ANGLE
                         factor *= 1.0 - (1.0 - depth) * (1.0 - offset / halfWidth)
                     }
                 }
-                next[t] = base[t] * factor
+                // Dwell and corner slowdowns stack multiplicatively; the official record's
+                // slowest non-start 5 s chord is still 0.61x its median, so cap the stack.
+                next[t] = base[t] * maxOf(DYNAMICS_FACTOR_FLOOR, factor)
             }
             shape = next
         }

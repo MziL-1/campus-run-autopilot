@@ -348,9 +348,18 @@ private class RawRunPoint(
     val gainSec: Long,
     val lat: Double,
     val lng: Double,
-    val speed: Double,
 ) {
     var radius: Double = RADIUS_DEFAULT
+
+    /**
+     * The official per-point `speed` is the **instantaneous pace in min/km**, not a speed:
+     * every point of real rrid=1393052063 satisfies `speed = round2(1000 / (60 * avgSpeed))`
+     * (median 5.26 min/km for a run whose point-wise `avgSpeed` median is 3.17 m/s, and the
+     * odd-looking 34.01 / 14.72 / 14.67 readings are just the short first/last hops).
+     * [dev.campusrun.core.track.TrackPoint.speedMps] therefore does NOT feed this field; it
+     * is set from the emitted geometry in [buildRunDataPoints].
+     */
+    var speed: Double = 0.0
     var totalDis: Double = 0.0
     var avgSpeed: Double = 0.0
     var bdS: Double = 0.0
@@ -435,7 +444,6 @@ private fun buildRunDataPoints(
         gainSec = startSec - 13L,
         lat = type5Lat,
         lng = type5Lng,
-        speed = 0.0,
     )
     chrono += RawRunPoint(
         id = 0,
@@ -443,18 +451,13 @@ private fun buildRunDataPoints(
         gainSec = startSec - 6L,
         lat = first.lat,
         lng = first.lng,
-        speed = 34.01,
     )
 
-    val noiseRng = Random(flagMs xor (durationSec.toLong() * 0x3C6EF372FE94F82BL))
     var lastCoord = LatLng(first.lat, first.lng)
     var previousCoord = lastCoord
     var e = 3
     while (e < durationSec) {
         val sample = sampleTrackAt(track, e.toDouble())
-        val noise = 1.0 + (noiseRng.nextDouble() - 0.5) * 0.24
-        // The first regular sample is a GPS-startup glitch in the official App (14.72).
-        val speed = if (e == 3) 14.72 else round2(max(0.0, sample.speedMps * noise))
         previousCoord = lastCoord
         chrono += RawRunPoint(
             id = 0,
@@ -462,15 +465,15 @@ private fun buildRunDataPoints(
             gainSec = startSec + e,
             lat = sample.lat,
             lng = sample.lng,
-            speed = speed,
         )
         lastCoord = LatLng(sample.lat, sample.lng)
         e += 5
     }
 
-    // Final type=6 is the GPS-drift end marker: a ~5.6 m position jump at run end with a
-    // glitch speed (real sample: 14.67, ~5.6 m from id128, avgSpeed 1.14). It does NOT
-    // add to totalDis — id129 keeps id128's totalDis in the real sample.
+    // Final type=6 is the GPS-drift end marker: a ~5.6 m position jump at run end. Its
+    // `avgSpeed`/`speed` then follow from that drift (real sample: 5.6 m over 5 s →
+    // avgSpeed 1.14 m/s, speed 14.67 min/km). It does NOT add to totalDis — id129 keeps
+    // id128's totalDis in the real sample.
     val stepX = (lastCoord.lng - previousCoord.lng) * mPerLng
     val stepY = (lastCoord.lat - previousCoord.lat) * mPerLat
     val stepNorm = sqrt(stepX * stepX + stepY * stepY)
@@ -483,7 +486,6 @@ private fun buildRunDataPoints(
         gainSec = startSec + durationSec,
         lat = lastCoord.lat + driftY / mPerLat,
         lng = lastCoord.lng + driftX / mPerLng,
-        speed = 14.67,
     )
 
     // Mark checkpoint hits (type=2) among the regular 5 s samples, in fixed-point order.
@@ -517,16 +519,19 @@ private fun buildRunDataPoints(
     // worse readings arrive in short contiguous runs (see [applyRadiusEpisodes]).
     applyRadiusEpisodes(chrono, flagMs)
 
-    // Derived chronological fields: cumulative haversine, avgSpeed, smoothed speed,
-    // heading, altitude and satellite count.
+    // Derived chronological fields: cumulative haversine, avgSpeed, the pace carried in
+    // `speed`, smoothed speed, heading, altitude and satellite count.
     var ema = 0.0
+    var sats = satelliteSeed(flagMs)
     for (i in chrono.indices) {
         val p = chrono[i]
         p.bdA = altitudeAt(p.gainSec - startSec)
-        p.count = satelliteCount(flagMs, p.gainSec)
+        sats = satelliteCount(sats, flagMs, p.gainSec)
+        p.count = sats
         if (i == 0) {
             p.totalDis = 0.0
             p.avgSpeed = 0.0
+            p.speed = 0.0
             p.bdS = 0.0
             p.bdD = 0.0
         } else {
@@ -534,7 +539,9 @@ private fun buildRunDataPoints(
             val dist = Geo.distanceM(LatLng(prev.lat, prev.lng), LatLng(p.lat, p.lng))
             p.totalDis = if (p.type == 6) prev.totalDis else prev.totalDis + dist
             val dt = (p.gainSec - prev.gainSec).toDouble()
-            p.avgSpeed = if (dt > 0.0) round2(dist / dt) else 0.0
+            val mps = if (dt > 0.0) dist / dt else 0.0
+            p.avgSpeed = round2(mps)
+            p.speed = if (mps > 0.0) round2(PACE_MIN_PER_KM_PER_MPS / mps) else 0.0
             p.bdD = if (dist > 1e-6) bearingDeg(LatLng(prev.lat, prev.lng), LatLng(p.lat, p.lng)) else prev.bdD
             ema = if (i == 1) p.avgSpeed else 0.7 * ema + 0.3 * p.avgSpeed
             p.bdS = round2(max(0.0, ema))
@@ -542,6 +549,9 @@ private fun buildRunDataPoints(
     }
     return chrono
 }
+
+/** `1000 m/km / 60 s/min`: pace in min/km = [PACE_MIN_PER_KM_PER_MPS] / (m/s). */
+private const val PACE_MIN_PER_KM_PER_MPS = 1000.0 / 60.0
 
 private data class TrackSample(val lat: Double, val lng: Double, val speedMps: Double)
 
@@ -621,11 +631,26 @@ private fun altitudeAt(t: Long): Double {
     return round2(value)
 }
 
-private fun satelliteCount(flagMs: Long, gainSec: Long): Int {
-    val x = flagMs * 31L + gainSec * 131L
+private fun satelliteSeed(flagMs: Long): Int {
+    val x = flagMs * -7046029254386353131L // 0x9E3779B97F4A7C15 (golden-ratio multiplier)
     val h = (x xor (x ushr 33)) * -49064778989728563L
     val v = (h xor (h ushr 33)) and 0x7fffffffL
-    return 46 + (v % 37L).toInt()
+    return 62 + (v % 17L).toInt()
+}
+
+/**
+ * Satellite count is a bounded random walk, not per-point noise: real
+ * rrid=1393052063 gives mean 70.9, sd 6.4, lag-1 autocorrelation 0.72 over 46..82, i.e.
+ * the sky quality drifts across the run. Independent draws would sit near autocorrelation
+ * 0 (our previous hash did: 0.05).
+ */
+private fun satelliteCount(previous: Int, flagMs: Long, gainSec: Long): Int {
+    val x = flagMs * 31L + gainSec * 131L + previous * 7919L
+    val h = (x xor (x ushr 33)) * -49064778989728563L
+    val v = (h xor (h ushr 33)) and 0x7fffffffL
+    val step = (v % (2L * SATELLITE_STEP + 1L)).toInt() - SATELLITE_STEP
+    val pull = (SATELLITE_MEAN - previous) / SATELLITE_REVERSION
+    return (previous + step + pull).coerceIn(SATELLITE_MIN, SATELLITE_MAX)
 }
 
 private fun bearingDeg(a: LatLng, b: LatLng): Double {
@@ -1012,6 +1037,13 @@ private fun JsonObject.intContent(key: String): Int? {
 
 private const val RADIUS_DEFAULT = 3.7900925
 private const val SIGN_FIELD_COUNT = 31
+
+/** Satellite-count random walk: real rrid=1393052063 spans 46..82, mean 70.9, sd 6.4. */
+private const val SATELLITE_MIN = 46
+private const val SATELLITE_MAX = 82
+private const val SATELLITE_MEAN = 70
+private const val SATELLITE_STEP = 7
+private const val SATELLITE_REVERSION = 3
 
 /**
  * The second accuracy the real handset reports. `rrid=1393052063` publishes exactly two

@@ -130,18 +130,28 @@ validFromHour = 10,
         }
     }
 
-    /** Diagnosis row 5: start-walk ramp + near-zero checkpoint dwell must exist. */
+    /**
+     * Diagnosis row 5 (varying pace), re-calibrated against the official record:
+     * rrid=1393052063 crosses every checkpoint WITHOUT stalling — its slowest non-start 5 s
+     * chord is 1.94 m/s against a 3.17 m/s median (0.61×) — so the envelope must vary while
+     * never containing a near-stop. A 0.14× dwell used to publish 22–114 min/km `speed`
+     * values in run_data, which no real record ever shows.
+     */
     @Test
-    fun `walk-in ramp and checkpoint dwell break the constant speed envelope`() {
+    fun `walk-in ramp and checkpoint slowdown vary the pace envelope without stalling`() {
         val speeds = pinnedTrack.map { it.speedMps }
         val median = speeds.sorted()[speeds.size / 2]
 
         assertTrue(
-            speeds.min() < 0.5,
-            "a checkpoint dwell must bring speed near zero, min=${speeds.min()} m/s",
+            speeds.min() < 0.85 * median,
+            "the pace envelope must not be constant, min=${speeds.min()} m/s median=$median",
         )
         assertTrue(
-            pinnedTrack.first().speedMps < 0.6 * median,
+            speeds.min() > 0.30 * median,
+            "a checkpoint must slow the runner, never stall it: min=${speeds.min()} vs median=$median",
+        )
+        assertTrue(
+            pinnedTrack.first().speedMps < 0.80 * median,
             "start-walk ramp missing: first=${pinnedTrack.first().speedMps} vs median=$median m/s",
         )
         assertTrue(speeds.max() > 1.8, "the running section must still run, max=${speeds.max()} m/s")
