@@ -145,6 +145,24 @@ class RoadNetwork private constructor(
     val edgeCount: Int get() = edges.size
 
     /**
+     * True when every checkpoint is within [maxSnapM] of some road node — the cheap
+     * "does this cached graph belong to this campus" test used by [RoadNetworkStore].
+     */
+    fun covers(checkpoints: List<LatLng>, maxSnapM: Double = 300.0): Boolean {
+        if (edges.isEmpty()) return false
+        for (cp in checkpoints) {
+            var best = Double.MAX_VALUE
+            for (i in lat.indices) {
+                val d = Geo.distanceM(cp, LatLng(lat[i], lng[i]))
+                if (d < best) best = d
+                if (best <= maxSnapM) break
+            }
+            if (best > maxSnapM) return false
+        }
+        return true
+    }
+
+    /**
      * Routes a closed loop through [checkpoints] in the given (declared) order.
      *
      * Returns null when the network cannot serve the request — no edges, an unreachable

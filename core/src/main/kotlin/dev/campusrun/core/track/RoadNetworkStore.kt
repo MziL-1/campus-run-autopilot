@@ -7,19 +7,20 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.net.URLEncoder
-import java.security.MessageDigest
 import java.util.concurrent.TimeUnit
-import kotlin.math.roundToInt
 
 /**
  * Disk cache + one-shot Overpass fetcher for the walkable road network around a set of
  * checkpoints (plan A of the 12-17 map review: route on real paths instead of a synthetic
  * ellipse).
  *
- * The cache file is keyed by the checkpoints' bounding box rounded to ~100 m, so a campus
- * is fetched once and reused by every later run ("离线预抓一次缓存"). `fetchIfMissing`
- * defaults to false: a normal run never talks to a third party unless the caller opts in
- * (CLI: `CAMPUS_ROADNET_FETCH=1`), and a missing cache simply falls back to the ellipse.
+ * The cache file is named after the checkpoints' bounding box (padded by [PAD_DEG]), so a
+ * campus is fetched once and reused by every later run ("离线预抓一次缓存"). When the
+ * school rotates its five checkpoints, the bbox shifts a little: [load] also accepts any
+ * cached graph whose box contains the new checkpoints and whose roads cover them.
+ * `fetchIfMissing` defaults to false: a normal run never talks to a third party unless
+ * the caller opts in (CLI: `CAMPUS_ROADNET_FETCH=1`), and a missing cache simply falls
+ * back to the ellipse.
  */
 class RoadNetworkStore(
     private val cacheDir: File,
@@ -29,23 +30,38 @@ class RoadNetworkStore(
     fun load(checkpoints: List<LatLng>, fetchIfMissing: Boolean = false): RoadNetwork? {
         if (checkpoints.isEmpty()) return null
         val box = BoundingBox.of(checkpoints)
-        val cacheFile = File(cacheDir, "roadnet-${box.key()}.json")
-        val cached = runCatching {
-            if (cacheFile.isFile) cacheFile.readText(Charsets.UTF_8) else null
-        }.getOrNull()
-        if (cached != null) {
-            val parsed = RoadNetwork.fromOverpassJson(cached)
-            if (parsed != null) return parsed
-            log("roadnet: cached ${cacheFile.name} is unusable")
+        val raw = BoundingBox.raw(checkpoints)
+        val exact = File(cacheDir, box.fileName())
+        val exactParsed = readNetwork(exact)
+        if (exactParsed != null && exactParsed.covers(checkpoints)) return exactParsed
+        // Any cached campus graph that contains these checkpoints (the school rotates its
+        // five checkpoints day to day, so the bbox key can drift a few hundred metres).
+        val files = runCatching {
+            cacheDir.listFiles { f -> f.isFile && f.name.startsWith("roadnet-") }
+        }.getOrNull().orEmpty()
+        for (f in files) {
+            if (f.name == exact.name) continue
+            val cachedBox = BoundingBox.fromFileName(f.name) ?: continue
+            if (!cachedBox.contains(raw)) continue
+            val net = readNetwork(f) ?: continue
+            if (net.covers(checkpoints)) return net
         }
         if (!fetchIfMissing) return null
         val body = fetch(box) ?: return null
         val parsed = RoadNetwork.fromOverpassJson(body) ?: return null
         runCatching {
             cacheDir.mkdirs()
-            cacheFile.writeText(body, Charsets.UTF_8)
+            exact.writeText(body, Charsets.UTF_8)
         }.onFailure { log("roadnet: cache write failed (${it.message})") }
-        log("roadnet: fetched ${parsed.edgeCount} walkable edges -> ${cacheFile.name}")
+        log("roadnet: fetched ${parsed.edgeCount} walkable edges -> ${exact.name}")
+        return parsed
+    }
+
+    private fun readNetwork(file: File): RoadNetwork? {
+        val text = runCatching { if (file.isFile) file.readText(Charsets.UTF_8) else null }.getOrNull()
+            ?: return null
+        val parsed = RoadNetwork.fromOverpassJson(text)
+        if (parsed == null) log("roadnet: cached ${file.name} is unusable")
         return parsed
     }
 
@@ -87,11 +103,12 @@ class RoadNetworkStore(
         val maxLat: Double,
         val maxLng: Double,
     ) {
-        fun key(): String {
-            val raw = "%.3f,%.3f,%.3f,%.3f".format(minLat, minLng, maxLat, maxLng)
-            val digest = MessageDigest.getInstance("MD5").digest(raw.toByteArray(Charsets.UTF_8))
-            return digest.joinToString("") { "%02x".format(it) }.take(12)
-        }
+        fun fileName(): String =
+            "roadnet-%.3f_%.3f_%.3f_%.3f.json".format(minLat, minLng, maxLat, maxLng)
+
+        fun contains(other: BoundingBox): Boolean =
+            other.minLat >= minLat && other.maxLat <= maxLat &&
+                other.minLng >= minLng && other.maxLng <= maxLng
 
         fun overpassQuery(): String =
             "[out:json][timeout:25];" +
@@ -100,14 +117,29 @@ class RoadNetworkStore(
 
         companion object {
             /** Padding around the checkpoints (~220 m) so nearby roads are included. */
-            private const val PAD_DEG = 0.002
+            const val PAD_DEG = 0.002
 
             fun of(checkpoints: List<LatLng>): BoundingBox {
-                val latMin = checkpoints.minOf { it.lat } - PAD_DEG
-                val latMax = checkpoints.maxOf { it.lat } + PAD_DEG
-                val lngMin = checkpoints.minOf { it.lng } - PAD_DEG
-                val lngMax = checkpoints.maxOf { it.lng } + PAD_DEG
-                return BoundingBox(latMin, lngMin, latMax, lngMax)
+                val r = raw(checkpoints)
+                return BoundingBox(r.minLat - PAD_DEG, r.minLng - PAD_DEG, r.maxLat + PAD_DEG, r.maxLng + PAD_DEG)
+            }
+
+            fun raw(checkpoints: List<LatLng>): BoundingBox = BoundingBox(
+                checkpoints.minOf { it.lat },
+                checkpoints.minOf { it.lng },
+                checkpoints.maxOf { it.lat },
+                checkpoints.maxOf { it.lng },
+            )
+
+            fun fromFileName(name: String): BoundingBox? {
+                val m = Regex("""roadnet-(-?[0-9.]+)_(-?[0-9.]+)_(-?[0-9.]+)_(-?[0-9.]+)\.json""")
+                    .matchEntire(name) ?: return null
+                return BoundingBox(
+                    m.groupValues[1].toDoubleOrNull() ?: return null,
+                    m.groupValues[2].toDoubleOrNull() ?: return null,
+                    m.groupValues[3].toDoubleOrNull() ?: return null,
+                    m.groupValues[4].toDoubleOrNull() ?: return null,
+                )
             }
         }
     }

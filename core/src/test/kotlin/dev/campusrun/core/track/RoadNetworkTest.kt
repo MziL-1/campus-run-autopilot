@@ -144,9 +144,24 @@ class RoadNetworkTest {
     fun `store reads a cached file and returns null when the cache is empty`() {
         val dir = Files.createTempDirectory("roadnet-test").toFile()
         try {
-            val store = RoadNetworkStore(File(dir, "cache"))
+            val cacheDir = File(dir, "cache")
+            val store = RoadNetworkStore(cacheDir)
             val checkpoints = listOf(sw, ne)
             assertNull(store.load(checkpoints, fetchIfMissing = false))
+            // Cache hit by exact padded-bbox file name.
+            cacheDir.mkdirs()
+            val name = "roadnet-%.3f_%.3f_%.3f_%.3f.json".format(
+                sw.lat - 0.002, sw.lng - 0.002, ne.lat + 0.002, ne.lng + 0.002,
+            )
+            File(cacheDir, name).writeText(overpassJson(), Charsets.UTF_8)
+            val loaded = store.load(checkpoints, fetchIfMissing = false)
+            assertNotNull(loaded)
+            assertEquals(4, loaded!!.edgeCount)
+            // A rotated checkpoint set on the same campus still finds the cached graph.
+            val rotated = listOf(LatLng(34.7486, 113.6147), LatLng(34.7493, 113.6153))
+            assertNotNull(store.load(rotated, fetchIfMissing = false))
+            // A far-away campus does not match the cached graph.
+            assertNull(store.load(listOf(LatLng(31.2, 121.4)), fetchIfMissing = false))
             val file = File(dir, "campus.json")
             file.writeText(overpassJson(), Charsets.UTF_8)
             assertEquals(4, store.loadFile(file)!!.edgeCount)
