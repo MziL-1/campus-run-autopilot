@@ -166,7 +166,14 @@ class SessionTimeline(private val clock: SessionClock) {
 "${(anchorServer - sportStartTimeMs) / 1000}s before the run anchor - " +
                     "the pre-flight anchor wins (a record never backdates)"
         }
-        val startServer = issuedStart ?: anchorServer
+        // The official record stores `startTime` on a whole second (real rrid=1393052063:
+        // 1797339904000) and every OBS artefact hangs off it (`flag = startTime - 2710`,
+        // `segment` first start = startTime - 6000, `totalTime` = floor(gainTime - startTime)).
+        // A sub-second anchor gets rounded by the server (12-17: 1797472836584 stored as
+        // 1797472837000), which silently shifted all 155 `totalTime` values by one second.
+        // Align forward to the next whole second so the stored instant equals ours and the
+        // record still never backdates past the pre-flight that issued its points.
+        val startServer = alignUpToWholeSecond(issuedStart ?: anchorServer)
         val startLocal = startServer - skewMs
         // A slightly-future server start is waited out HERE: pre-flight stays strictly
         // before the window and the first post-run request still lands at/after stop.
@@ -241,3 +248,13 @@ class SessionTimeline(private val clock: SessionClock) {
         }
     }
 }
+
+/**
+ * Ceil [ms] to the next whole second. The official App stores startTime on a whole second
+ * (real rrid=1393052063: 1797339904000) and hangs every OBS anchor off it; a sub-second
+ * anchor is rounded by the server, which shifts lag/	otalTime/segment boundaries
+ * away from the stored record (12-17 submission: 1797472836584 stored as 1797472837000).
+ * Rounding UP keeps issuance <= startTime (never backdates) and is idempotent for values
+ * that are already whole seconds.
+ */
+private fun alignUpToWholeSecond(ms: Long): Long = ((ms + 999L) / 1000L) * 1000L

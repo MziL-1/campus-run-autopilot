@@ -74,16 +74,20 @@ fun `pre-flight legs land strictly before the window and post-run legs after it`
             window.stopTimeMs - window.startTimeMs,
             "stop - start must be exact: Settlement requires it",
         )
+        // The anchor (pre-flight + skew) is rounded UP to a whole second: the official App
+        // stores startTime on a whole second and the server rounds sub-second anchors,
+        // which shifted every totalTime/flag/segment anchor of the 12-17 record.
         assertEquals(
-            START_MS + SKEW_MS,
+            ALIGNED_ANCHOR_MS,
             window.startTimeMs,
-            "startTime is anchored at pre-flight completion + the stage-1 skew",
+            "startTime is the pre-flight anchor rounded up to a whole second",
         )
-        //The whole silence wait, and nothing else, is what the clock was asked to sleep
-        // (the fakerecords every request; a real wait would have taken 760 s here).
-        assertEquals(listOf(DURATION_SEC * 1000L), clock.sleeps,"one silence wait, exact duration")
+        assertEquals(0L, window.startTimeMs % 1000L, "startTime must be on a whole second")
+        // The sub-second wait to the aligned start, then the whole silence window.
+        assertEquals(listOf(ALIGNED_ANCHOR_MS - (START_MS + SKEW_MS), DURATION_SEC * 1000L), clock.sleeps,
+            "alignment wait, then one silence wait of exact duration")
         assertEquals(
-            START_MS + SKEW_MS + DURATION_SEC * 1000L,
+            ALIGNED_ANCHOR_MS + DURATION_SEC * 1000L,
             window.stopTimeMs,
             "stopTime = startTime + duration, never a second clock reading",
         )
@@ -128,7 +132,7 @@ fun `pre-flight legs land strictly before the window and post-run legs after it`
     fun `a fresh server sportStartTime moves the anchor forward andis waited out`() {
         // Issued 5 s after the anchor: the window opens ON it (五点签发<= startTime holds),
         // the difference is slept here (still zero HTTP), and stop stays start + duration.
-        val issuedStart = START_MS + SKEW_MS + 5_000
+        val issuedStart = START_MS + 5_000 // whole second, ~8 s after the pre-flight anchor
         val window = timeline.startRunWindow(DURATION_SEC, SKEW_MS, sportStartTimeMs = issuedStart)
 
         assertEquals(issuedStart, window.startTimeMs, "a plausible server start wins the anchor")
@@ -137,12 +141,12 @@ fun `pre-flight legs land strictly before the window and post-run legs after it`
             window.stopTimeMs,
             "the arithmetic never changes: stop = start + duration",
         )
-        assertEquals(5_000L, clock.sleeps.first(), "the 5 s wait to the server start is slept here")
+        assertEquals(issuedStart - SKEW_MS - START_MS, clock.sleeps.first(), "the wait to the server start is slept here")
         assertNull(timeline.sportStartNote, "an honored value needs no note")
 
         timeline.awaitRunStop()
         assertEquals(
-            listOf(5_000L, DURATION_SEC * 1000L),
+            listOf(issuedStart - SKEW_MS - START_MS, DURATION_SEC * 1000L),
             clock.sleeps,
             "pre-start wait, then the silence window",
         )
@@ -158,7 +162,7 @@ fun `pre-flight legs land strictly before the window and post-run legs after it`
         val window = timeline.startRunWindow(DURATION_SEC, SKEW_MS, sportStartTimeMs = stale)
 
         assertEquals(
-            START_MS + SKEW_MS,
+            ALIGNED_ANCHOR_MS,
             window.startTimeMs,
 "a record never backdates past the pre-flight that issued its points",
         )
@@ -182,5 +186,8 @@ fun `pre-flight legs land strictly before the window and post-run legs after it`
         const val START_MS = 1_760_000_000_000L
         const val DURATION_SEC = 760
         const val SKEW_MS = -2_800L
+
+        /** [START_MS] + [SKEW_MS] rounded up to the next whole second. */
+        const val ALIGNED_ANCHOR_MS = 1_759_999_998_000L
     }
 }
