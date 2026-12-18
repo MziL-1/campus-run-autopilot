@@ -22,6 +22,7 @@ import dev.campusrun.core.track.AmapRouteStore
 import dev.campusrun.core.track.RoadNetwork
 import dev.campusrun.core.track.RoadNetworkStore
 import dev.campusrun.core.track.WalkRouteSource
+import dev.campusrun.core.track.routeCheckpoints
 import dev.campusrun.core.track.TrackSynthesizer
 import dev.campusrun.core.telemetry.RunRefreshClient
 import dev.campusrun.core.telemetry.TelemetryClient
@@ -413,7 +414,7 @@ internal fun executeRun(
     // Overpass graph covers this campus (CAMPUS_ROADNET_FILE or ~/.campusrun/roadnet/).
     // Local read in the normal case; CAMPUS_ROADNET_FETCH=1 lets it prefetch once — both
     // land before the silence window opens. Missing network -> ellipse fallback.
-    val roadNetwork = runCatching { roadNetworkLoader(checkpoints) }.getOrNull()
+    val roadNetwork = runCatching { roadNetworkLoader(routeCheckpoints(policy)) }.getOrNull()
     log(
         if (roadNetwork != null) "roadnet: loaded, routing over real walkable paths"
         else "roadnet: none, using synthetic loop",

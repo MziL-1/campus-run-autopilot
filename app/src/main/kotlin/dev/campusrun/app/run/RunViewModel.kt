@@ -25,6 +25,7 @@ import dev.campusrun.core.session.Token
 import dev.campusrun.core.session.WallClock
 import dev.campusrun.core.track.RoadNetwork
 import dev.campusrun.core.track.WalkRouteSource
+import dev.campusrun.core.track.routeCheckpoints
 import dev.campusrun.core.track.TrackPoint
 import dev.campusrun.core.track.TrackSynthesizer
 import dev.campusrun.core.telemetry.RunRefreshClient
@@ -581,8 +582,7 @@ class CoreRunStages(
         PolicyClient(api).fetch(token, mode = 1, selectUnid = selectUnid)
 
     override fun synthesize(policy: RunPolicy, distanceM: Int, durationSec: Int, seed: Long): List<TrackPoint> {
-        val checkpoints = policy.requiredPoints + policy.optionalPoints
-        val network = roadNetworkLoader(checkpoints)
+        val network = roadNetworkLoader(routeCheckpoints(policy))
         return TrackSynthesizer.synthesize(policy, distanceM, durationSec, seed, network)
     }
 

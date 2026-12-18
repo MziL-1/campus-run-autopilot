@@ -10,3 +10,18 @@ import dev.campusrun.core.policy.LatLng
 interface WalkRouteSource {
     fun routeLoop(checkpoints: List<LatLng>, targetDistanceM: Int, seed: Long): RoadRoute?
 }
+
+/**
+ * The checkpoints of [policy] in the order the route must pass them: the server's issued
+ * order when present (`fivePointJson` positions), else required-then-optional, with any
+ * extra issued points appended. Used for route-source lookup/fetch so an Amap leg list is
+ * keyed by the same sequence the synthesizer routes through.
+ */
+fun routeCheckpoints(policy: RunPolicy): List<LatLng> {
+    val declared = if (policy.issuedPoints.isNotEmpty()) {
+        policy.issuedPoints.map { it.gcj }
+    } else {
+        policy.requiredPoints + policy.optionalPoints
+    }
+    return (declared + policy.requiredPoints + policy.optionalPoints).distinct()
+}
