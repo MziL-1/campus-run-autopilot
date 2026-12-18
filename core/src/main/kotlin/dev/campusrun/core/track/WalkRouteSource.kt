@@ -1,6 +1,7 @@
 package dev.campusrun.core.track
 
 import dev.campusrun.core.policy.LatLng
+import dev.campusrun.core.policy.RunPolicy
 
 /**
  * A source of real walkable routes for a run (plan A of the 12-17 map review): given the
