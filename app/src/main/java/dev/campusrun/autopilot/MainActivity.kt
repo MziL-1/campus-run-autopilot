@@ -49,6 +49,8 @@ import okhttp3.EventListener
 import okhttp3.OkHttpClient
 import okhttp3.Response
 import dev.campusrun.core.track.AmapRouteStore
+import dev.campusrun.core.track.CampusOverlayStore
+import dev.campusrun.core.track.OverlayRouteSource
 import dev.campusrun.core.track.RoadNetworkStore
 import java.io.File
 import java.net.InetAddress
@@ -258,8 +260,14 @@ class MainActivity : ComponentActivity() {
                                     // Amap walking routes first, then the OSM road graph.
                                     roadNetworkLoader = { pts ->
                                         val dir = File(filesDir, "roadnet")
-                                        AmapRouteStore(dir).load(pts, apiKey = null, fetchIfMissing = false)
-                                            ?: RoadNetworkStore(dir).load(pts)
+                                        val overlay = CampusOverlayStore(dir).load(pts)
+                                        val osm = RoadNetworkStore(dir).load(pts)
+                                        if (overlay != null && osm != null) {
+                                            OverlayRouteSource(osm, overlay)
+                                        } else {
+                                            AmapRouteStore(dir).load(pts, apiKey = null, fetchIfMissing = false)
+                                                ?: osm
+                                        }
                                     },
                                 ),
                                 token = token,

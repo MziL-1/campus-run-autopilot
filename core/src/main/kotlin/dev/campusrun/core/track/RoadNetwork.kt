@@ -31,22 +31,32 @@ import kotlin.random.Random
 class RoadRoute internal constructor(
     val loopPoints: List<LatLng>,
     val loopLengthM: Double,
-    val pinArcsM: List<Double>,
+    override val pinArcsM: List<Double>,
     private val seed: Long,
-) {
+) : RoutePlan {
+    override fun passesOf(pinIndex: Int, upToM: Double): List<Double> {
+        val out = ArrayList<Double>()
+        var arc = pinArcsM[pinIndex]
+        while (arc < upToM) {
+            out += arc
+            arc += loopLengthM
+        }
+        return out
+    }
+
     /**
      * A polyline of [lengthM] metres: as many complete laps of [loopPoints] as fit, then
      * the prefix of one more lap cut exactly at [lengthM]. Every lap after the first is
-     * offset sideways by a small seeded wobble (≤ [Wobble.AMPLITUDE_M]) so repeated laps
-     * differ like a real runner's lines do.
+     * offset sideways by a small seeded wobble so repeated laps differ like a real
+     * runner's lines do.
      */
-    fun polyline(lengthM: Double): List<LatLng> {
+    override fun polyline(lengthM: Double): List<LatLng> {
         require(lengthM > 0.0) { "route length must be positive, got $lengthM" }
         val laps = max(1, floor(lengthM / loopLengthM).toInt())
         val out = ArrayList<LatLng>()
         var total = 0.0
         for (lap in 0..laps) {
-            val lapPoints = wobble(loopPoints, lap)
+            val lapPoints = wobbleLap(loopPoints, lap, seed)
             for (k in lapPoints.indices) {
                 if (lap > 0 && k == 0) continue
                 val p = lapPoints[k]
@@ -70,50 +80,107 @@ class RoadRoute internal constructor(
         }
         return out
     }
+}
 
-    private fun wobble(points: List<LatLng>, lap: Int): List<LatLng> {
-        if (lap == 0) return points
-        val rng = Random(seed xor (0x5EEDL * (lap + 1)))
-        val phase1 = rng.nextDouble() * 2 * Math.PI
-        val phase2 = rng.nextDouble() * 2 * Math.PI
-        val out = ArrayList<LatLng>(points.size)
-        var arc = 0.0
-        for (i in points.indices) {
-            val p = points[i]
-            if (i > 0) arc += Geo.distanceM(points[i - 1], p)
-            if (i == 0 || i == points.size - 1) {
+/**
+ * A route for a campus with a [CampusOverlay]: the checkpoint tour (a prefix polyline from
+ * checkpoint 0 through every checkpoint to the point where the track loop is joined),
+ * followed by repeated laps of the 400 m track loop (counter-clockwise) until the target
+ * length. Checkpoints are passed once, on the tour; laps only fill the distance.
+ */
+class OverlayRoutePlan internal constructor(
+    private val prefix: List<LatLng>,
+    private val loop: List<LatLng>,
+    override val pinArcsM: List<Double>,
+    private val seed: Long,
+) : RoutePlan {
+    private val prefixLengthM: Double = Geo.pathLengthM(prefix)
+    private val loopLengthM: Double = Geo.pathLengthM(loop)
+
+    override fun passesOf(pinIndex: Int, upToM: Double): List<Double> =
+        if (pinArcsM[pinIndex] < upToM) listOf(pinArcsM[pinIndex]) else emptyList()
+
+    override fun polyline(lengthM: Double): List<LatLng> {
+        require(lengthM >= prefixLengthM - 1e-6) {
+            "route length $lengthM is shorter than the checkpoint tour ($prefixLengthM)"
+        }
+        val out = ArrayList<LatLng>()
+        var total = 0.0
+        fun append(p: LatLng): Boolean {
+            if (out.isEmpty()) {
                 out += p
-                continue
+                return false
             }
-            val prev = points[i - 1]
-            val next = points[i + 1]
-            // Local perpendicular in metres (east/north).
-            val kx = 111_320.0 * cos(Math.toRadians(p.lat))
-            val ky = 111_320.0
-            val dx = (next.lng - prev.lng) * kx
-            val dy = (next.lat - prev.lat) * ky
-            val len = sqrt(dx * dx + dy * dy)
-            if (len < 1e-9) {
-                out += p
-                continue
+            val last = out.last()
+            if (last.lat == p.lat && last.lng == p.lng) return false
+            val segLen = Geo.distanceM(last, p)
+            if (total + segLen >= lengthM) {
+                val remain = lengthM - total
+                val f = if (segLen > 0.0) (remain / segLen).coerceIn(0.0, 1.0) else 0.0
+                out += LatLng(last.lat + (p.lat - last.lat) * f, last.lng + (p.lng - last.lng) * f)
+                return true
             }
-            val nx = -dy / len
-            val ny = dx / len
-            val offset = Wobble.AMPLITUDE_M * (
-                0.65 * sin(2 * Math.PI * arc / Wobble.WAVELENGTH_A_M + phase1) +
-                    0.35 * sin(2 * Math.PI * arc / Wobble.WAVELENGTH_B_M + phase2)
-                )
-            out += LatLng(p.lat + ny * offset / ky, p.lng + nx * offset / kx)
+            total += segLen
+            out += p
+            return false
+        }
+        for (p in prefix) {
+            if (append(p)) return out
+        }
+        val laps = max(1, floor((lengthM - prefixLengthM) / loopLengthM).toInt() + 1)
+        for (lap in 0 until laps) {
+            val lapPoints = wobbleLap(loop, lap, seed)
+            for (k in lapPoints.indices) {
+                if (lap > 0 && k == 0) continue
+                if (append(lapPoints[k])) return out
+            }
         }
         return out
     }
-
-    internal object Wobble {
-        const val AMPLITUDE_M = 1.1
-        const val WAVELENGTH_A_M = 41.0
-        const val WAVELENGTH_B_M = 17.0
-    }
 }
+
+/** Per-lap lateral wobble of a loop polyline; lap 0 is the untouched geometry. */
+private fun wobbleLap(points: List<LatLng>, lap: Int, seed: Long): List<LatLng> {
+    if (lap == 0) return points
+    val rng = Random(seed xor (0x5EEDL * (lap + 1)))
+    val phase1 = rng.nextDouble() * 2 * Math.PI
+    val phase2 = rng.nextDouble() * 2 * Math.PI
+    val out = ArrayList<LatLng>(points.size)
+    var arc = 0.0
+    for (i in points.indices) {
+        val p = points[i]
+        if (i > 0) arc += Geo.distanceM(points[i - 1], p)
+        if (i == 0 || i == points.size - 1) {
+            out += p
+            continue
+        }
+        val prev = points[i - 1]
+        val next = points[i + 1]
+        // Local perpendicular in metres (east/north).
+        val kx = 111_320.0 * cos(Math.toRadians(p.lat))
+        val ky = 111_320.0
+        val dx = (next.lng - prev.lng) * kx
+        val dy = (next.lat - prev.lat) * ky
+        val len = sqrt(dx * dx + dy * dy)
+        if (len < 1e-9) {
+            out += p
+            continue
+        }
+        val nx = -dy / len
+        val ny = dx / len
+        val offset = ROUTE_WOBBLE_AMPLITUDE_M * (
+            0.65 * sin(2 * Math.PI * arc / 41.0 + phase1) +
+                0.35 * sin(2 * Math.PI * arc / 17.0 + phase2)
+            )
+        out += LatLng(p.lat + ny * offset / ky, p.lng + nx * offset / kx)
+    }
+    return out
+}
+
+private const val ROUTE_WOBBLE_AMPLITUDE_M = 1.1
+
+/** A checkpoint inside the field within this distance of the track loop is visited on the loop. */
+private const val INSIDE_PIN_MAX_M = 15.0
 
 /**
  * Walkable road network parsed from an OpenStreetMap Overpass API response
@@ -259,6 +326,215 @@ class RoadNetwork private constructor(
         }
         if (loopLen > targetDistanceM) return null
         return RoadRoute(loop, loopLen, pinArcs.toList(), seed = seed)
+    }
+
+    /**
+     * Routes [checkpoints] (declared order) over the OSM graph constrained by [overlay]
+     * (12-18 field review): OSM edges touching the field polygon are removed (工人路 and
+     * the service road used to cut straight through the field), the track loop is added
+     * as the only path inside the field, the entrances join the outside road network to
+     * the loop, checkpoints inside the field are visited at the nearest loop node (within
+     * [INSIDE_PIN_MAX_M]) and outside checkpoints attach to outside nodes only. The route
+     * is the checkpoint tour followed by counter-clockwise track laps to the target.
+     */
+    fun routeWithOverlay(
+        checkpoints: List<LatLng>,
+        targetDistanceM: Int,
+        seed: Long,
+        overlay: CampusOverlay,
+    ): RoutePlan? {
+        if (checkpoints.isEmpty() || edges.isEmpty() || targetDistanceM <= 0) return null
+        // Copy adjacency, clipping every OSM edge that touches the field polygon.
+        val adj = ArrayList<ArrayList<Link>>(lat.size + overlay.trackLoop.size + overlay.entrances.size + checkpoints.size)
+        for (i in lat.indices) adj.add(ArrayList())
+        for (e in edges) {
+            val a = LatLng(lat[e.a], lng[e.a])
+            val b = LatLng(lat[e.b], lng[e.b])
+            if (overlay.segmentCrossesField(a, b)) continue
+            adj[e.a] += Link(e.b, e.lengthM)
+            adj[e.b] += Link(e.a, e.lengthM)
+        }
+        val nodeLat = lat.toMutableList()
+        val nodeLng = lng.toMutableList()
+        fun addNode(p: LatLng): Int {
+            nodeLat += p.lat
+            nodeLng += p.lng
+            adj.add(ArrayList())
+            return nodeLat.size - 1
+        }
+        fun addUndirected(a: Int, b: Int) {
+            val len = Geo.distanceM(LatLng(nodeLat[a], nodeLng[a]), LatLng(nodeLat[b], nodeLng[b]))
+            if (len <= 0.0) return
+            adj[a] += Link(b, len)
+            adj[b] += Link(a, len)
+        }
+        fun nodeOf(i: Int): LatLng = LatLng(nodeLat[i], nodeLng[i])
+
+        // Outside road nodes: base nodes not inside the field.
+        val outsideRoad = (0 until lat.size).filter { !overlay.insideField(LatLng(lat[it], lng[it])) }
+
+        // Track loop: closed polyline; drop a duplicated closing point for the node ring.
+        val loopPts = if (overlay.trackLoop.size > 1 &&
+            Geo.distanceM(overlay.trackLoop.first(), overlay.trackLoop.last()) < 0.5
+        ) {
+            overlay.trackLoop.dropLast(1)
+        } else {
+            overlay.trackLoop
+        }
+        if (loopPts.size < 3) return null
+        val ring = loopPts.indices.map { addNode(loopPts[it]) }.toMutableList()
+        for (i in ring.indices) addUndirected(ring[i], ring[(i + 1) % ring.size])
+
+        // Nearest point on the loop: a gate or inside checkpoint attaches to the closest
+        // point of the nearest loop SEGMENT (splitting that edge with a new ring node),
+        // not to the nearest existing vertex. With sparse loops that keeps the connector
+        // perpendicular to the track, so the field boundary is crossed right at the gate.
+        fun nearestOnRing(p: LatLng): Int {
+            var bestIdx = 0
+            var bestT = 0.0
+            var bestPoint = nodeOf(ring[0])
+            var bestDist = Double.POSITIVE_INFINITY
+            for (i in ring.indices) {
+                val a = nodeOf(ring[i])
+                val b = nodeOf(ring[(i + 1) % ring.size])
+                val proj = projectOnSegment(p, a, b)
+                if (proj.distM < bestDist) {
+                    bestDist = proj.distM
+                    bestIdx = i
+                    bestT = proj.t
+                    bestPoint = proj.point
+                }
+            }
+            if (bestT <= 1e-9) return ring[bestIdx]
+            if (bestT >= 1.0 - 1e-9) return ring[(bestIdx + 1) % ring.size]
+            val a = ring[bestIdx]
+            val b = ring[(bestIdx + 1) % ring.size]
+            val node = addNode(bestPoint)
+            adj[a].removeAll { it.to == b }
+            adj[b].removeAll { it.to == a }
+            addUndirected(a, node)
+            addUndirected(node, b)
+            ring.add(bestIdx + 1, node)
+            return node
+        }
+
+        // Entrances: gate nodes joining outside roads and the track loop.
+        val entranceNodes = IntArray(overlay.entrances.size)
+        for ((i, gate) in overlay.entrances.withIndex()) {
+            val node = addNode(gate)
+            entranceNodes[i] = node
+            outsideRoad.sortedBy { Geo.distanceM(nodeOf(it), gate) }.take(2).forEach { addUndirected(node, it) }
+            addUndirected(node, nearestOnRing(gate))
+        }
+
+        // Checkpoint nodes: inside ones visit the nearest point of the track loop (no
+        // straight cut across the field); outside ones attach to outside road/entrance
+        // nodes only.
+        val cpNodes = IntArray(checkpoints.size)
+        for ((i, cp) in checkpoints.withIndex()) {
+            if (overlay.insideField(cp)) {
+                val nearLoop = nearestOnRing(cp)
+                val d = Geo.distanceM(nodeOf(nearLoop), cp)
+                cpNodes[i] = if (d <= INSIDE_PIN_MAX_M) nearLoop else {
+                    val n = addNode(cp)
+                    addUndirected(n, nearLoop)
+                    n
+                }
+            } else {
+                val n = addNode(cp)
+                val cand = outsideRoad + entranceNodes.toList()
+                cand.sortedBy { Geo.distanceM(nodeOf(it), cp) }.take(2).forEach { addUndirected(n, it) }
+                cpNodes[i] = n
+            }
+        }
+
+        fun dijkstraAll(from: Int): Pair<DoubleArray, IntArray> {
+            val dist = DoubleArray(adj.size) { Double.POSITIVE_INFINITY }
+            val prev = IntArray(adj.size) { -1 }
+            val queue = PriorityQueue<Pair<Double, Int>>(compareBy { it.first })
+            dist[from] = 0.0
+            queue += 0.0 to from
+            while (queue.isNotEmpty()) {
+                val (d, u) = queue.poll()
+                if (d > dist[u]) continue
+                for (link in adj[u]) {
+                    val nd = d + link.lengthM
+                    if (nd < dist[link.to]) {
+                        dist[link.to] = nd
+                        prev[link.to] = u
+                        queue += nd to link.to
+                    }
+                }
+            }
+            return dist to prev
+        }
+        fun pathTo(prev: IntArray, from: Int, to: Int): List<Int>? {
+            val path = ArrayList<Int>()
+            var cur = to
+            while (cur != -1) {
+                path += cur
+                if (cur == from) break
+                cur = prev[cur]
+            }
+            if (path.lastOrNull() != from) return null
+            path.reverse()
+            return path
+        }
+
+        val route = ArrayList<LatLng>()
+        var arc = 0.0
+        val pinArcs = DoubleArray(checkpoints.size)
+        fun appendNode(node: Int) {
+            val p = nodeOf(node)
+            if (route.isEmpty()) {
+                route += p
+                return
+            }
+            val last = route.last()
+            val d = Geo.distanceM(last, p)
+            if (d <= 1e-9) return
+            arc += d
+            route += p
+        }
+        fun appendPath(path: List<Int>, skipFirst: Boolean) {
+            for (k in path.indices) {
+                if (k == 0 && skipFirst) continue
+                appendNode(path[k])
+            }
+        }
+
+        // Legs between consecutive checkpoints (declared order).
+        appendNode(cpNodes[0])
+        pinArcs[0] = 0.0
+        for (i in 0 until checkpoints.size - 1) {
+            val (dist, prev) = dijkstraAll(cpNodes[i])
+            if (dist[cpNodes[i + 1]] == Double.POSITIVE_INFINITY) return null
+            val path = pathTo(prev, cpNodes[i], cpNodes[i + 1]) ?: return null
+            appendPath(path, skipFirst = true)
+            pinArcs[i + 1] = arc
+        }
+        // From the last checkpoint to the nearest reachable track-loop node.
+        val lastDij = dijkstraAll(cpNodes[checkpoints.size - 1])
+        var joinNode = -1
+        var joinDist = Double.POSITIVE_INFINITY
+        for (n in ring) {
+            if (lastDij.first[n] < joinDist) {
+                joinDist = lastDij.first[n]
+                joinNode = n
+            }
+        }
+        if (joinNode < 0 || joinDist == Double.POSITIVE_INFINITY) return null
+        val joinPath = pathTo(lastDij.second, cpNodes[checkpoints.size - 1], joinNode) ?: return null
+        appendPath(joinPath, skipFirst = true)
+        if (arc >= targetDistanceM) return null
+
+        // Rotate the loop to start at the join node, keeping its CCW direction.
+        val joinIdx = ring.indexOf(joinNode)
+        if (joinIdx < 0) return null
+        val rotated = ArrayList<LatLng>(ring.size + 1)
+        for (k in ring.indices) rotated += nodeOf(ring[(joinIdx + k) % ring.size])
+        rotated += rotated.first()
+        return OverlayRoutePlan(route, rotated, pinArcs.toList(), seed)
     }
 
     private data class Projection(val t: Double, val point: LatLng, val distM: Double)

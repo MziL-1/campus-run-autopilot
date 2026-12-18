@@ -19,6 +19,8 @@ import dev.campusrun.core.session.TimeSync
 import dev.campusrun.core.session.Token
 import dev.campusrun.core.session.WallClock
 import dev.campusrun.core.track.AmapRouteStore
+import dev.campusrun.core.track.CampusOverlayStore
+import dev.campusrun.core.track.OverlayRouteSource
 import dev.campusrun.core.track.RoadNetwork
 import dev.campusrun.core.track.RoadNetworkStore
 import dev.campusrun.core.track.WalkRouteSource
@@ -148,6 +150,13 @@ internal fun identityDir(): File = File(System.getProperty("user.home"), ".campu
  */
 internal fun defaultRoadNetworkLoader(checkpoints: List<LatLng>): WalkRouteSource? {
     val dir = File(identityDir(), "roadnet")
+    // 12-18 field review: a campus overlay (enclosed track field + gates + 400 m loop)
+    // wins over the plain road graph: routes enter/leave the field only through its gates
+    // and fill the distance with track laps.
+    val overlay = CampusOverlayStore(dir).load(checkpoints)
+    if (overlay != null) {
+        RoadNetworkStore(dir).load(checkpoints)?.let { return OverlayRouteSource(it, overlay) }
+    }
     val amapKey = System.getenv("CAMPUS_AMAP_KEY")?.takeIf { it.isNotBlank() }
     AmapRouteStore(dir).load(checkpoints, apiKey = amapKey, fetchIfMissing = amapKey != null)
         ?.let { return it }

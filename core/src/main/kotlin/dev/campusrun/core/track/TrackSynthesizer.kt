@@ -207,6 +207,15 @@ object TrackSynthesizer {
 
         val rng = Random(seed)
 
+        // Vary the total distance run to run (12-18 review): never stop at exactly the
+        // requested target every time. Slack 0..29 m under it (for 2030: 2001..2030), above
+        // the 2000 m floor and under the dayGoal + 30 m ceiling. Drawn from its own RNG so
+        // the existing seeded geometry streams (ellipse shape, speed, accuracy) are
+        // unchanged for a given seed.
+        val slackRng = Random(seed xor 0x5A17_C0DEL)
+        val maxSlack = minOf(30, (targetDistanceM * 0.025).toInt()).coerceAtLeast(1)
+        val target = targetDistanceM - slackRng.nextInt(0, maxSlack)
+
         // Local metric frame around the fence's bounding-box centre.
         val latMin = fence.minOf { it.lat }
         val latMax = fence.maxOf { it.lat }
@@ -332,12 +341,12 @@ object TrackSynthesizer {
         // it instead of the synthetic ellipse (no chords through buildings, no hairpins).
         // A null route (no data / unreachable / lap too long) falls through to the ellipse.
         if (routeSource != null) {
-            val roadRoute = routeSource.routeLoop(pinTargets, targetDistanceM, seed)
-            if (roadRoute != null) {
-                return synthesizeOnRoad(
+            val plan = routeSource.routeLoop(pinTargets, target, seed)
+            if (plan != null) {
+                return synthesizeOnRoute(
                     frame = frame,
-                    roadRoute = roadRoute,
-                    targetDistanceM = targetDistanceM,
+                    plan = plan,
+                    targetDistanceM = target,
                     durationSec = durationSec,
                     seed = seed,
                     rng = rng,
@@ -388,14 +397,14 @@ fun findMaxScale(laps: Int): Double {
         var laps = 1
         var maxScale = findMaxScale(laps)
         var loopLenM = polylineLength(routeAt(maxScale, laps)) / laps
-        while (loopLenM * laps <targetDistanceM * 1.05 && laps < MAX_LAPS) {
-            val needed = ceil(targetDistanceM * 1.05 / loopLenM).toInt()
+        while (loopLenM * laps < target * 1.05 && laps < MAX_LAPS) {
+            val needed = ceil(target * 1.05 / loopLenM).toInt()
             laps = if (needed > laps) minOf(needed, MAX_LAPS) else minOf(laps + 1, MAX_LAPS)
             maxScale = findMaxScale(laps)
             loopLenM = polylineLength(routeAt(maxScale, laps)) / laps
         }
-        require(loopLenM *laps >= targetDistanceM * 1.05) {
-            "fence cannot contain $targetDistanceM m: largest in-fence loop is "+
+        require(loopLenM *laps >= target * 1.05) {
+            "fence cannot contain $target m: largest in-fence loop is "+
                 "${loopLenM * laps} m over $laps laps"
         }
 
@@ -446,12 +455,12 @@ fun findMaxScale(laps: Int): Double {
         }
 
         // Bracket the length root: collapsed route shorter than target, max loop longer.
-        require(emittedLengthAt(SCALE_FLOOR) < targetDistanceM) {
-            "target $targetDistanceM m is below the minimum detour length " +
+        require(emittedLengthAt(SCALE_FLOOR) < target) {
+            "target $target m is below the minimum detour length " +
                 "(${emittedLengthAt(SCALE_FLOOR)} m with $laps laps)"
         }
-        require(emittedLengthAt(maxScale) >= targetDistanceM) {
-"largest in-fence loop emits only ${emittedLengthAt(maxScale)} m for a $targetDistanceM m target"
+        require(emittedLengthAt(maxScale) >= target) {
+            "largest in-fence loop emits only ${emittedLengthAt(maxScale)} m for a $target m target"
         }
 
         // Bisect the loop scale; invariant: valid(lenLo) && len(lenLo) < target <= len(lenHi).
@@ -459,7 +468,7 @@ fun findMaxScale(laps: Int): Double {
         var lenHi = maxScale
         repeat(LENGTH_BISECTIONS) {
             val mid = (lenLo + lenHi) / 2
-            if (validAt(mid, laps) && emittedLengthAt(mid) < targetDistanceM) {
+            if (validAt(mid, laps) && emittedLengthAt(mid) < target) {
                 lenLo = mid
             } else {
                 lenHi = mid
@@ -480,23 +489,23 @@ fun findMaxScale(laps: Int): Double {
         )
         val track = emit(frame, route, shape, skip, accuracy, jitter, cadenceWobble, durationSec)
         val finalLengthM = Geo.pathLengthM(track.map { LatLng(it.lat, it.lng) })
-        require(abs(finalLengthM - targetDistanceM) / targetDistanceM<= 0.03) {
-            "synthesized path length $finalLengthM m is not within 3% of $targetDistanceM m"
+        require(abs(finalLengthM - target) / target <= 0.03) {
+            "synthesized path length $finalLengthM m is not within 3% of $target m"
         }
         return track
     }
 
     /**
-     * Road-network branch of [synthesize] (12-17 map review): walks the real walkable
-     * route from [RoadRoute] instead of the synthetic ellipse. The route length is
-     * bisected so the *emitted* 1 Hz path lands on [targetDistanceM] (sampling cuts
-     * corners, so the polyline is slightly longer than the emitted path), then the same
-     * realism dynamics (start ramp, checkpoint dwell, corner slowdown, speed profile,
+     * Route-plan branch of [synthesize] (12-17 road network / 12-18 campus overlay):
+     * walks the real route from [RoutePlan] instead of the synthetic ellipse. The route
+     * length is bisected so the *emitted* 1 Hz path lands on [targetDistanceM] (sampling
+     * cuts corners, so the polyline is slightly longer than the emitted path), then the
+     * same realism dynamics (start ramp, checkpoint dwell, corner slowdown, speed profile,
      * cadence, accuracy, jitter, missed fixes) are applied.
      */
-    private fun synthesizeOnRoad(
+    private fun synthesizeOnRoute(
         frame: Frame,
-        roadRoute: RoadRoute,
+        plan: RoutePlan,
         targetDistanceM: Int,
         durationSec: Int,
         seed: Long,
@@ -508,22 +517,20 @@ fun findMaxScale(laps: Int): Double {
         jitter: IntArray,
         rampSec: Int,
     ): List<TrackPoint> {
-        // One dwell event per checkpoint arrival on every lap it is passed.
+        // One dwell event per checkpoint pass (loop plans repeat their pins per lap).
         val dwells = ArrayList<DwellEvent>()
-        for (arc0 in roadRoute.pinArcsM) {
+        for (i in plan.pinArcsM.indices) {
             val depth = DWELL_DEPTH_MIN + rng.nextDouble() * (DWELL_DEPTH_MAX - DWELL_DEPTH_MIN)
             val width = DWELL_WIDTH_MIN_M + rng.nextDouble() * (DWELL_WIDTH_MAX_M - DWELL_WIDTH_MIN_M)
             val halfSec = ceil(width / 0.4).toInt()
-            var arc = arc0
-            while (arc < targetDistanceM * 1.2) {
+            for (arc in plan.passesOf(i, targetDistanceM * 1.2)) {
                 dwells += DwellEvent(arc, depth, halfSec)
-                arc += roadRoute.loopLengthM
             }
         }
         val turnDepthAt: (Int) -> Double = { index -> roadTurnDepth(seed, index) }
 
         fun emitAt(routeLengthM: Double): Pair<List<Vec2>, List<TrackPoint>> {
-            val route = roadRoute.polyline(routeLengthM).map { frame.toLocal(it) }
+            val route = plan.polyline(routeLengthM).map { frame.toLocal(it) }
             val shape = refineDynamics(
                 route = route,
                 base = speedFactors,
