@@ -119,6 +119,9 @@ class RoadNetworkTest {
         val track = TrackSynthesizer.synthesize(policy, 1000, 500, 42L, network)
         val length = Geo.pathLengthM(track.map { LatLng(it.lat, it.lng) })
         assertTrue(kotlin.math.abs(length - 1000.0) / 1000.0 <= 0.03, "length $length")
+        // The bisection lands just BELOW the target: a dayGoal+30 m ceiling refuses a
+        // track of 1000.0x m (12-18 live run was refused for 2030.0x > 2030).
+        assertTrue(length <= 1000.0 && length >= 990.0, "length must be just under target: $length")
         // Both checkpoints are passed closely.
         for (cp in listOf(cp0, cp1)) {
             val nearest = track.minOf { Geo.distanceM(LatLng(it.lat, it.lng), cp) }

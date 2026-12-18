@@ -540,7 +540,11 @@ fun findMaxScale(laps: Int): Double {
             return Geo.pathLengthM(track.map { LatLng(it.lat, it.lng) })
         }
 
-        // Bisect the polyline length so the emitted path lands at/just above the target.
+        // Bisect the polyline length so the emitted path lands just BELOW the target, the
+        // same side the ellipse bisection picks (`lenLo`): the platform caps a run at
+        // dayGoal + 30 m slack (2000 + 30 = 2030 today), so an emitted length of
+        // 2030.0x is refused with 距离超限 while 2029.x passes both the ceiling and the
+        // 2000 m floor.
         var lo = targetDistanceM.toDouble()
         var hi = targetDistanceM * 1.15
         require(emittedLength(hi) >= targetDistanceM) {
@@ -550,7 +554,7 @@ fun findMaxScale(laps: Int): Double {
             val mid = (lo + hi) / 2
             if (emittedLength(mid) < targetDistanceM) lo = mid else hi = mid
         }
-        val (_, track) = emitAt(hi)
+        val (_, track) = emitAt(lo)
         val finalLengthM = Geo.pathLengthM(track.map { LatLng(it.lat, it.lng) })
         require(abs(finalLengthM - targetDistanceM) / targetDistanceM <= 0.03) {
             "synthesized road path length $finalLengthM m is not within 3% of $targetDistanceM m"
